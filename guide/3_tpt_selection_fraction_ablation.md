@@ -1,92 +1,56 @@
-# TPT 样本数量消融
+# 3. TPT 低熵视图筛选消融
 
-该流程比较同一张测试图像的低熵视图筛选策略.
+比较同一张测试图像使用不同数量或比例的低熵视图时的 TPT 效果。先完成 [准备工作](0_preparation.md)，在仓库根目录执行 `conda activate clip`。基础协议和通用参数见 [TPT 图像分类](2_tpt_classification.md)。
 
-## 1. 配置与准备
+## 1. 配置
 
-运行前先完成[准备工作](0_preparation.md)
-配置文件：`configs/evaluation/3_tpt_selection_fraction_ablation.yaml`
+评测配置：[3_tpt_selection_fraction_ablation.yaml](../configs/evaluation/3_tpt_selection_fraction_ablation.yaml)；绘图配置：[3_tpt_selection_fraction_plots.json](../configs/visualization/3_tpt_selection_fraction_plots.json)。当前评测使用 64 views、count `1–10`，额外加入 Only origin，记录到 Top-10，并自动绘图。
 
-## 2. Smoke test
+## 2. 筛选设置
+
+`selection_counts` 与 `selection_fractions` 必须恰有一个为 `true`。
+
+| 模式 | YAML | 约束 | CLI 覆盖示例 |
+| --- | --- | --- | --- |
+| Count | `selection_counts: true`，使用 `count_options` | 非空、唯一整数，位于 `[1, views]` | `--selection-counts 1 2 3 4 5` |
+| Fraction | `selection_fractions: true`，使用 `fraction_options` | 非空、唯一，位于 `(0, 1]`，且 `int(views × fraction) ≥ 1` | `--selection-fractions 0.02 0.04 0.06 0.08 0.1` |
+
+Fraction 模式实际选择 `int(views × fraction)` 个视图；CLI 自动切换模式。切换到 fraction 后，绘图 JSON 的 `data.x_column` 改为 `selection_percent`，标题和 `axis.xlabel` 同步改为百分比；count 模式使用 `selection_count`。
+
+保留增广扫描并加入原图基线：
+
+```yaml
+augment: true
+only_origin: true
+```
+
+`augment: false` 只生成标准原图视图，此时 count 只能为 `[1]`，fraction 只能为 `[1.0]`。`only_origin: false` 不生成额外原图任务；绘图的 `zero_shot.enabled: false` 仅隐藏 zero-shot 横轴类别。
+
+## 3. 小规模验证（Smoke test）
 
 ```bash
 python scripts/3_evaluate_tpt_selection_ablation.py \
   --config configs/evaluation/3_tpt_selection_fraction_ablation.yaml \
-  --selection-counts 1 2 \
+  --models ViT-B/16 --datasets imagenet-a --seeds 42 \
+  --views 8 --selection-counts 1 2 \
   --devices cuda:0 --num-workers 0 --limit 2 \
-  --output-root /tmp/tpt_selection_smoke --idea smoke
+  --output-root smoke_test/outputs/3_tpt_selection_fraction_ablation --idea smoke
 ```
 
-## 3. 正式运行
+当前 `only_origin: true`，因此生成 count 1、count 2 和 Only origin 三个任务；结果位于 `smoke_test/outputs/3_tpt_selection_fraction_ablation/idea_smoke/`。
+
+## 4. 正式运行
 
 ```bash
 python scripts/3_evaluate_tpt_selection_ablation.py \
   --config configs/evaluation/3_tpt_selection_fraction_ablation.yaml
 ```
 
-## fraction 与 count 模式
+`top_k: K` 同时记录 TPT 与 zero-shot 的 Top-1 至 Top-K：逐任务字段为 `topk_correct`、`topk_accuracy` 及对应 `zero_shot_` 字段；汇总 CSV 使用 `topN_accuracy_percent`、`topN_std_percent` 及对应 `zero_shot_` 字段。
 
-两个开关必须一 `True` 一 `False`
+## 5. 绘图与重绘
 
-### Count 模式
-
-设置 `selection_counts: true` 和 `selection_fractions: false` 后，只读取 `count_options`。每个 count 必须唯一且位于 `[1, views]`。命令行可临时覆盖：
-
-```bash
-python scripts/3_evaluate_tpt_selection_ablation.py \
-  --config configs/evaluation/3_tpt_selection_fraction_ablation.yaml \
-  --selection-counts 1 2 3 4 5
-```
-
-### Fraction 模式
-
-设置 `selection_fractions: true` 和 `selection_counts: false` 后，只读取 `fraction_options`。每个 fraction 必须唯一且位于 `(0, 1]`，实际选择数量为：
-
-```text
-max(1, int(views × fraction))
-```
-
-
-```bash
-python scripts/3_evaluate_tpt_selection_ablation.py \
-  --config configs/evaluation/3_tpt_selection_fraction_ablation.yaml \
-  --selection-fractions 0.02 0.04 0.06 0.08 0.1
-```
-
-## Only origin 与无增广
-
-推荐的对比设置是：
-
-```yaml
-augment: true     # 保留 count/fraction 增广扫描
-only_origin: true # 添加 Only origin 任务
-```
-
-
-`augment: false` 表示整个运行只生成原图标准视图. 此时 count 模式只能使用 `[1]`，fraction 模式只能使用 `[1.0]`
-
-## Top-k 记录与选择性绘图
-
-`top_k: K` 会记录 TPT 和 CLIP zero-shot 的 Top-1 至 Top-K：
-
-- 逐任务：`topk_correct`、`topk_accuracy`、`zero_shot_topk_correct`、`zero_shot_topk_accuracy`。
-- 汇总 CSV：`topN_accuracy_percent`、`topN_std_percent` 及对应 `zero_shot_` 字段。
-
-
-`CLIP zero-shot` 横轴类别会自动使用相同的 Top-N 选择和颜色。设置 `zero_shot.enabled: false` 可隐藏该类别；`only_origin: false` 则不会生成 Only origin 数据。
-
-## 绘图配置
-
-自动绘图由评测 YAML 控制：
-
-```yaml
-plot:
-  enabled: true
-  config: configs/visualization/3_tpt_selection_fraction_plots.json
-```
-
-绘制范围由绘图配置的 `data.series` 独立决定.
-要只绘制 Top-1、Top-3、Top-5，可在 `3_tpt_selection_fraction_plots.json` 中设置为：
+自动绘图由评测 YAML 的 `plot.enabled` 和 `plot.config` 控制；绘制哪些 Top-N 由 JSON 的 `data.series` 决定，例如只画 Top-1、Top-3、Top-5：
 
 ```json
 "series": [
@@ -96,76 +60,44 @@ plot:
 ]
 ```
 
-绘图 JSON 的关键字段：
+Zero-shot 使用相同的 Top-N 选择和颜色。
 
-| 字段 | 作用 |
+| JSON 字段 | 作用 |
 | --- | --- |
-| `data.evaluation_config` | 用评测 YAML 自动推导数据和输出路径。 |
-| `data.model`, `data.dataset` | 从汇总 CSV 选择一组结果。 |
-| `data.learning_rate` | 视图筛选图所用的学习率；LR 消融图设为 `null`。 |
-| `data.x_column` | count 模式用 `selection_count`；fraction 模式用 `selection_percent`。 |
-| `data.series` | 选择要绘制的 Top-N、颜色和 marker。 |
-| `zero_shot.enabled`, `label` | 显示和命名独立 zero-shot 横轴类别。 |
-| `bar.enabled`, `line.enabled` | 启用柱状图或折线图。 |
-| `bar.value_format` | 柱顶数值格式，例如 `{:.1f}` 表示保留一位小数。 |
-| `line.value_labels` | 是否在折线点旁标注数值。 |
-| `line.highlight_best` | 是否用 marker 标出指定指标最优点。 |
-| `legend.ncol` | 图例列数。 |
-| `axis.ylim` | 统一 y 轴范围。 |
+| `data.evaluation_config` | 从评测 YAML 的 `output_root`、`idea` 推导输入和输出路径 |
+| `data.model`、`data.dataset` | 选择一组模型和数据集结果 |
+| `data.learning_rate` | 按 LR 筛选；LR 消融时设为 `null` |
+| `data.x_column`、`data.series` | 横轴字段、指标与颜色/marker |
+| `zero_shot.enabled`、`zero_shot.label` | 显示和命名 zero-shot 类别 |
+| `bar.enabled`、`line.enabled` | 开启柱状图、折线图 |
+| `bar.value_format` | 柱顶数值格式，如 `{:.1f}` |
+| `line.value_labels`、`line.highlight_best` | 点值标注、最优点标记 |
+| `legend.ncol`、`axis.ylim` | 图例列数、纵轴范围 |
 
-切换到 fraction 模式时，同时修改绘图 JSON：
-
-```json
-"x_column": "selection_percent"
-```
-
-并把标题和 `axis.xlabel` 中的 count 改为百分比描述。
-
-## 独立重绘
-
-完成评测后，只需运行：
+独立重绘：
 
 ```bash
 python scripts/3_plot_tpt_selection_ablation.py \
   --config configs/visualization/3_tpt_selection_fraction_plots.json
 ```
 
-绘图脚本读取 `data.evaluation_config` 指向的评测 YAML，并根据其中的 `output_root` 和 `idea` 自动推导。`idea` 非空时路径为：
+默认读取 `<run_root>/summary/selection_fraction_chart_data.csv`，输出到 `summary/plots/`；`<run_root>` 为 `output_root`，`idea` 非空时追加 `idea_<name>/`。若评测时用 CLI 改过路径，应同步修改绘图配置或使用随图保存的绘图包。
+
+## 6. 输出
+
+基础结果结构见 [TPT 输出](2_tpt_classification.md#5-输出)，另生成：
 
 ```text
-输入：<output_root>/idea_<idea>/summary/selection_fraction_chart_data.csv
-输出：<output_root>/idea_<idea>/summary/plots/
+<run_root>/summary/plots/
+  selection_fraction_bar.{png,pdf}
+  selection_fraction_line.{png,pdf}
+  selection_fraction_plot_data.csv
+  selection_fraction_plots_config.json
+  3_plot_tpt_selection_ablation.py
 ```
 
-
-绘图目录还会保存 `selection_fraction_plot_data.csv`、绘图配置副本和脚本副本，可在不重新评测的情况下复现图片：
+整个绘图目录可移动；进入该目录后运行下列命令，无需重新评测：
 
 ```bash
-cd /path/to/your/run/summary/plots
 python 3_plot_tpt_selection_ablation.py --config selection_fraction_plots_config.json
-```
-
-## 输出
-
-```text
-<run_root>/
-  seed_<seed>/results.csv
-  seed_<seed>/results.json
-  summary/
-    results.csv
-    results.json
-    average_results.csv
-    average_results.json
-    selection_fraction_results.csv
-    selection_fraction_results.json
-    selection_fraction_results.md
-    selection_fraction_chart_data.csv
-    plots/
-      selection_fraction_bar.png
-      selection_fraction_bar.pdf
-      selection_fraction_line.png
-      selection_fraction_line.pdf
-      selection_fraction_plot_data.csv
-      selection_fraction_plots_config.json
-      3_plot_tpt_selection_ablation.py
 ```

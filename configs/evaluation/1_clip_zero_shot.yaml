@@ -3,7 +3,7 @@ class_index: configs/visualization/imagenet_class_index.json
 class_names: configs/evaluation/imagenet_classes_tpt.json
 model_root: models
 output_root: runs/1_clip_zero_shot
-idea: 4_datasets
+idea: rank_distribution
 datasets:
   - imagenetv2
   - imagenet-a
@@ -21,8 +21,10 @@ devices:
   - cuda:3
 prompt_template: "a photo of a {}."
 seeds:
-  # - 42
-  # - 43
-  - 44
+  # Deterministic zero-shot preprocessing needs only one seed.
+  - 42
+# Shared cutoff for ground-truth ranks and sorted prediction probability means.
+top_k: 10
+plot_config: configs/visualization/1_clip_zero_shot_plots.json
 limit: null
 log_file: run.log

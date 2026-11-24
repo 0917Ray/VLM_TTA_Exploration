@@ -18,4 +18,4 @@ visualization = ["matplotlib>=3.6", "numpy>=1.23"]
 
 [tool.setuptools]
 package-dir = {"" = "scripts"}
-py-modules = ["evaluate_clip_zeroshot"]
+py-modules = ["evaluate_clip_zeroshot", "plot_clip_rank_distribution"]

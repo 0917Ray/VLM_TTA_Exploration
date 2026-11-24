@@ -1,108 +1,54 @@
-# 7. TPT Prediction and Loss Transition Statistics
+# 7. TPT 预测与 Loss 状态转移统计
 
-该工作流统计 one-step TPT 前后的样本状态转移，并生成两张四分类柱状图。所有命令从仓库根目录执行。
-
-工作流链路：
-
-```text
-guide/7_tpt_transition_stats.md
-  -> configs/evaluation/7_tpt_transition_stats.yaml
-  -> scripts/7_evaluate_tpt_transition_stats.py
-  -> data/raw + models
-  -> runs/7_tpt_transition_stats/run_<id>/
-  -> summary CSV/Markdown + reproducible plots
-```
+统计一步 TPT 前后的预测正误及 entropy/监督 CE 变化。先完成 [准备工作](0_preparation.md)，在仓库根目录执行 `conda activate clip`。
 
 ## 1. 实验协议
 
-每个样本独立执行：
+每张图像重置 prompt 和 optimizer state，生成一个标准中心裁剪与 `views - 1` 个增强视图。初始 prompt 按单视图 entropy 选择最低的 `int(views × selection_fraction)` 个视图，固定索引后执行一步 AdamW entropy 更新。
 
-1. 恢复初始化 prompt，并清空 optimizer state。
-2. 生成一个 canonical center crop 和 `views - 1` 个随机增强视图。
-3. 在更新前按单视图 entropy 选择最低的 `int(views × selection_fraction)` 个视图。
-4. 使用所选视图平均预测分布的 marginal entropy 做一步 AdamW TPT。
-5. 使用更新后的 prompt 重新计算 canonical prediction、所选视图 entropy 和监督 cross-entropy。
-6. 丢弃当前 prompt update，下一张图像重新开始。
-
-准确率状态只比较 canonical view：
-
-- `correct_to_correct`：更新前正确，TPT 后仍正确；
-- `correct_to_wrong`：更新前正确，TPT 后错误；
-- `wrong_to_correct`：更新前错误，TPT 后正确；
-- `wrong_to_wrong`：更新前错误，TPT 后仍错误。
-
-这些 transition 的具体含义为：
-
-| Transition | 含义 | 对 TPT 效果的解释 |
-| --- | --- | --- |
-| `correct_to_correct` | 更新前后的 top-1 预测均等于真实标签 | TPT 保持了原本正确的决策。 |
-| `correct_to_wrong` | 更新前 top-1 预测正确，更新后变为错误 | TPT 引入了有害退化。 |
-| `wrong_to_correct` | 更新前 top-1 预测错误，更新后变为正确 | TPT 成功纠正了原本的错误。 |
-| `wrong_to_wrong` | 更新前后的 top-1 预测均不等于真实标签 | TPT 未能纠正错误；更新前后的错误类别可能不同，因此不表示模型输出没有变化。 |
-
-loss 状态在 **同一组由初始 prompt 选出的视图** 上比较。设所选视图的平均预测分布为：
+预测正误使用更新前后的标准视图；loss 使用同一组所选视图的平均预测分布：
 
 $$
-\bar p = \frac{1}{M}\sum_{j=1}^{M}\operatorname{softmax}(z_j).
+\bar p=\frac{1}{M}\sum_{j=1}^{M}\operatorname{softmax}(z_j),\qquad
+L_{\mathrm{ent}}=-\sum_c\bar p_c\log\bar p_c,\qquad
+L_{\mathrm{CE}}=-\log\bar p_y.
 $$
 
-TPT entropy 和有标签 marginal cross-entropy 分别为：
+真实标签只用于 CE 和评估，不参与视图选择或更新。每张图像结束后丢弃更新。
 
-$$
-\mathcal L_{\mathrm{ent}} = -\sum_c \bar p_c\log\bar p_c,
-$$
+| 预测转移 | 含义 |
+| --- | --- |
+| `correct_to_correct` | 保持初始正确预测 |
+| `correct_to_wrong` | 更新引入错误 |
+| `wrong_to_correct` | 更新纠正错误 |
+| `wrong_to_wrong` | 更新前后均错误，错误类别可能改变 |
 
-$$
-\mathcal L_{\mathrm{CE}} = -\log\bar p_y.
-$$
+| Loss 转移 | 含义 |
+| --- | --- |
+| `entropy_down_ce_down` | 分布更集中，真实类别概率上升 |
+| `entropy_down_ce_up_or_equal` | 分布更集中，真实类别概率未提高 |
+| `entropy_up_or_equal_ce_up_or_equal` | 集中程度与监督目标均未改善 |
+| `entropy_up_or_equal_ce_down` | 真实类别概率上升，entropy 未下降 |
 
-真实标签只用于计算 $\mathcal L_{\mathrm{CE}}$ 和最终统计，不参与视图选择、entropy backward 或 optimizer step。这里的 CE 是 one-hot label 与平均预测分布之间的 cross-entropy，因而和 TPT entropy 使用相同的视图及概率聚合方式。
+`after < before - loss_tolerance` 才算下降，其余进入 `up_or_equal`。持平数量另存为 `entropy_equal_count`、`cross_entropy_equal_count`，因此 `up_or_equal` 不等于严格上升。
 
-四个 loss 桶为：
+## 2. 配置与调度
 
-- `entropy_down_ce_down`：预测分布变得更集中，同时真实类别的概率上升；entropy 目标与监督目标在这一步的结果一致；
-- `entropy_down_ce_up_or_equal`：预测分布变得更集中，但真实类别的概率没有提高；entropy minimization 可能强化了错误方向；
-- `entropy_up_or_equal_ce_up_or_equal`：预测置信度和监督目标均未改善；
-- `entropy_up_or_equal_ce_down`：真实类别的概率提高，但 entropy 没有下降；监督意义上的改善没有被 entropy 指标捕获。
+配置：[7_tpt_transition_stats.yaml](../configs/evaluation/7_tpt_transition_stats.yaml)。
 
-这里 entropy 只衡量预测分布的集中程度，不衡量预测是否正确；entropy 下降可能来自模型更加确信一个错误类别。相对地，CE 下降等价于平均预测分布赋给真实类别的概率上升，但也不保证 top-1 类别已经变为真实类别。
+| 字段 | 当前 YAML 值 / 含义 |
+| --- | --- |
+| `datasets`、`models` | `[imagenet-a]`、`[ViT-B/16]` |
+| `learning_rates`、`seeds` | `[0.003]`、`[123]`；各值展开为独立任务 |
+| `devices` | `cuda:0–3`，任务轮询分配，同卡串行 |
+| `views`、`selection_fraction` | `64`、`0.1`，实际选择 6 个视图 |
+| `weight_decay`、`loss_tolerance` | `0.01`、`1e-8` |
+| `limit`、`num_workers` | `null` 为全量、每任务 2 个 DataLoader workers |
+| `output_root`、`idea`、`run_name` | 输出根目录、可选 idea 子目录、执行 ID；run name 为空时使用时间戳 |
 
-当 `after < before - loss_tolerance` 时记为下降，否则进入 `up_or_equal` 桶。这样四个桶覆盖所有样本。脚本还单独保存 entropy/CE 在 tolerance 内持平的数量，避免把持平误读为严格上升。
+配置优先级为默认值 < YAML < CLI；相对路径以仓库根目录解析，CLI 不改写 YAML。完整任务为模型 × 数据集 × LR × seed，不拆分到多卡；默认仅一个任务，使用 `cuda:0`。任务数少于设备数时仅使用前面的设备。
 
-上述 loss transition 是执行一次有限步长 AdamW 更新后观察到的结果统计，反映两个目标在该更新结果上的一致或冲突，不等价于原始梯度的 cosine similarity，也不能单独作为二者存在因果关系的证据。
-
-## 2. 默认配置
-
-主配置为 `configs/evaluation/7_tpt_transition_stats.yaml`：
-
-| 字段 | 默认值 | 含义 |
-| --- | --- | --- |
-| `datasets` | `[imagenet-a]` | 要运行的数据集；可指定多个。 |
-| `models` | `[ViT-B/16]` | CLIP checkpoint。 |
-| `learning_rates` | `[0.003]` | 每个 LR 展开为独立任务。 |
-| `seeds` | `[123]` | 每个 seed 展开为独立任务。 |
-| `devices` | `cuda:0` 至 `cuda:3` | 任务轮询分配，每张 GPU 同时最多运行一个任务。 |
-| `views` | `64` | 一个 canonical view 加 63 个随机增强。 |
-| `selection_fraction` | `0.1` | 当前实际选择 6 个最低 entropy 视图。 |
-| `weight_decay` | `0.01` | AdamW weight decay。 |
-| `loss_tolerance` | `1e-8` | 判断 loss 是否下降/持平的绝对 tolerance。 |
-| `limit` | `null` | 每个任务的样本上限；`null` 表示完整数据集。 |
-| `num_workers` | `2` | 每个完整任务内部的 DataLoader workers。 |
-| `run_name` | `null` | 空值使用时间戳；显式值用于固定执行目录名。 |
-
-配置优先级为脚本默认值 `<` YAML `<` CLI。相对路径以仓库根目录解析，CLI 覆盖不会修改 YAML。
-
-一个完整任务是：
-
-```text
-model × dataset × learning_rate × seed
-```
-
-完整任务按顺序 round-robin 分配到 `devices`。单个任务不会切分到多卡，每张卡同一时刻最多执行一个任务。任务数少于 GPU 数时只使用前面的设备；因此默认的一个数据集、一个模型、一个 LR、一个 seed 只使用 `cuda:0`。
-
-## 3. Smoke Test
-
-先用 8 个样本、8 views 验证数据、模型、一步更新、汇总和自动绘图：
+## 3. 小规模验证（Smoke test）
 
 ```bash
 python scripts/7_evaluate_tpt_transition_stats.py \
@@ -111,105 +57,66 @@ python scripts/7_evaluate_tpt_transition_stats.py \
   --learning-rates 0.003 --seeds 123 --devices cuda:0 \
   --views 8 --selection-fraction 0.25 \
   --num-workers 0 --limit 8 \
-  --output-root /tmp/tpt_transition_stats_smoke
+  --output-root smoke_test/outputs/7_tpt_transition_stats
 ```
 
-该运行选择 2 个最低 entropy 视图，并应生成：
-
-```text
-/tmp/tpt_transition_stats_smoke/run_<id>/
-├── COMPLETED.json
-├── resolved_config.yaml
-├── seed_123/
-│   ├── results.{json,csv,md}
-│   └── vit-b-16__imagenet-a__lr_0p003/
-│       ├── sample_transitions.{json,csv,jsonl}
-│       └── task_result.json
-└── summary/
-    ├── summary.md
-    ├── accuracy_transition_plot_data.csv
-    ├── loss_transition_plot_data.csv
-    └── plots/
-```
-
-Smoke test 的比例只验证执行链路，不用于研究结论。
+选择 2 个低熵视图，输出位于 `smoke_test/outputs/7_tpt_transition_stats/run_<id>/`。检查完成标记、逐样本记录和两张转移图；比例仅用于验证流程。
 
 ## 4. 正式运行
-
-运行默认的 ImageNet-A、seed 123、LR 0.003：
 
 ```bash
 python scripts/7_evaluate_tpt_transition_stats.py \
   --config configs/evaluation/7_tpt_transition_stats.yaml
 ```
 
-例如同时运行两个数据集、两个 LR 和两个 seeds：
+多数据集、LR 和 seed 可追加 `--datasets imagenet-a imagenet-r --learning-rates 0.001 0.003 --seeds 42 123`，产生 8 个任务，四张 GPU 各串行执行两个任务。
 
-```bash
-python scripts/7_evaluate_tpt_transition_stats.py \
-  --config configs/evaluation/7_tpt_transition_stats.yaml \
-  --datasets imagenet-a imagenet-r \
-  --learning-rates 0.001 0.003 \
-  --seeds 42 123 \
-  --devices cuda:0 cuda:1 cuda:2 cuda:3
-```
-
-该命令生成 `1 model × 2 datasets × 2 LRs × 2 seeds = 8` 个任务；四张卡各自串行处理两个任务。
-
-## 5. 输出
-
-每次执行使用独立目录：
+## 5. 输出与统计
 
 ```text
-runs/7_tpt_transition_stats/run_<id>/
-├── resolved_config.yaml
-├── run_<timestamp>.log
-├── COMPLETED.json
-├── seed_123/
-│   ├── results.{json,csv,md}
-│   ├── <model>__<dataset>__lr_<lr>/
-│   │   ├── task.log
-│   │   ├── task_result.json
-│   │   └── sample_transitions.{json,csv,jsonl}
-│   └── summary/
-│       ├── summary.md
-│       ├── average_results.{json,csv}
-│       ├── accuracy_transition_plot_data.csv
-│       ├── loss_transition_plot_data.csv
-│       └── plots/
-└── summary/
-    ├── results.{json,csv,md}
-    ├── average_results.{json,csv}
-    ├── summary.md
-    ├── accuracy_transition_plot_data.csv
-    ├── loss_transition_plot_data.csv
-    └── plots/
+<output_root>/[idea_<name>/]run_<id>/
+  resolved_config.yaml
+  run_<timestamp>.log
+  COMPLETED.json
+  seed_<seed>/
+    results.{json,csv,md}
+    <model>__<dataset>__lr_<lr>/
+      task.log
+      task_result.json
+      sample_transitions.{jsonl,json,csv}
+    summary/
+      summary.md
+      average_results.{json,csv}
+      accuracy_transition_plot_data.csv
+      loss_transition_plot_data.csv
+      plots/
+  summary/                             # 跨 seed
+    results.{json,csv,md}
+    average_results.{json,csv}
+    summary.md
+    accuracy_transition_plot_data.csv
+    loss_transition_plot_data.csv
+    plots/
 ```
 
-`sample_transitions.jsonl` 每处理一个样本立即追加，长任务中断时仍可检查已有记录。任务完成后导出 JSON 和 CSV。每个样本包含前后 prediction、正确性、两种 loss、delta、四分类名称、视图索引和 AMP 状态。
+JSONL 逐样本追加，任务结束后导出 JSON/CSV；记录包含更新前后预测、正确性、两种 loss 及 delta、转移类别、所选视图索引和 AMP 状态，中断后可检查已有记录。
 
-跨 seed 比例先在每个 seed 内计算，再对 seed-level proportions 求平均。误差条使用 sample standard deviation；只有一个 seed 时不确定性为 undefined，机器结果保存为 `null`，图中不显示误差条。只有任务、汇总和绘图全部成功后才写 `COMPLETED.json`。
+跨 seed 先计算各 seed 比例，再求均值与样本标准差（`ddof=1`）。单 seed 的标准差未定义，机器结果为 `null`，图中不画误差条。任务、汇总和绘图全部成功才写 `COMPLETED.json`。
 
-## 6. 绘图与独立重绘
+## 6. 绘图与重绘
 
-评测成功后自动生成：
+自动绘图使用 [7_tpt_transition_stats.yaml](../configs/visualization/7_tpt_transition_stats.yaml)，在 `summary/plots/<model>__<dataset>__lr_<lr>/` 生成 `accuracy_transitions.{png,pdf}`、`loss_transitions.{png,pdf}`。
 
-```text
-summary/plots/<model>__<dataset>__lr_<lr>/
-├── accuracy_transitions.{png,pdf}
-└── loss_transitions.{png,pdf}
-```
+准确率图在 Correct → Wrong 标红叉、Wrong → Correct 标绿勾；loss 图在 entropy down / CE down 标绿勾、entropy down / CE up or equal 标红叉。标记为矢量图元，`annotations` 控制开关、尺寸、偏移和颜色。
 
-`summary/plots/` 同时保存实际绘图 CSV、有效配置和绘图脚本副本。修改展示参数后可独立重绘最近一个完成的默认运行：
-
-accuracy 图默认在 `Correct -> Wrong` 上方绘制红色叉号，在 `Wrong -> Correct` 上方绘制绿色勾选框。loss 图在 `Entropy down / CE down` 上方绘制绿色勾选框，在 `Entropy down / CE up or equal` 上方绘制红色叉号。标记由矢量图元生成，避免 PDF 依赖彩色 Emoji 字体；可通过绘图配置中的 `annotations` 调整开关、尺寸、偏移和颜色。
+重绘默认配置最近一次完成的运行：
 
 ```bash
 python scripts/7_plot_tpt_transition_stats.py \
   --config configs/visualization/7_tpt_transition_stats.yaml
 ```
 
-重绘指定结果：
+指定结果重绘：
 
 ```bash
 python scripts/7_plot_tpt_transition_stats.py \
@@ -219,12 +126,10 @@ python scripts/7_plot_tpt_transition_stats.py \
   --output-dir /path/to/run/summary/replotted
 ```
 
-独立重绘不加载数据集或模型 checkpoint。
+图旁保存绘图 CSV、有效配置和脚本副本，重绘无需数据集或 checkpoint。
 
-## 7. 解释边界
+## 7. 结果解释
 
-- 这是使用测试标签进行统计的 oracle analysis；不能把 loss 转移图描述为完全无标签的 TTA 评测。
-- CE 不参与 TPT 更新，因此图回答的是 entropy step 是否同时改善监督目标，而不是 supervised prompt tuning 本身的准确率。
-- 正确到错误与错误到正确的比例比净准确率变化提供更多信息，但不能单独解释为何某个样本发生转移。
-- `up_or_equal` 含持平样本；严格持平数量应从 `task_result.json` 的 `entropy_equal_count` 和 `cross_entropy_equal_count` 核对。
-- 不同 seed 改变随机增强；正式比较 LR 或数据集时应保持 views、selection、模型和 seed 列表一致。
+Entropy 下降只说明分布更集中，可能强化错误类别；CE 下降表示真实类别概率上升，仍不保证 Top-1 正确。Loss 转移是有限步长 AdamW 更新后的结果，不等价于梯度 cosine，也不能单独证明因果关系。
+
+CE 属于使用测试标签的 oracle analysis；TPT 更新本身无标签。比较 LR/数据集时保持模型、views、筛选比例和 seed 列表一致。正误转移比净准确率变化更细，但不能独自解释转移原因。

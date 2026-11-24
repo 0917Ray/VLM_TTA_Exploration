@@ -156,6 +156,57 @@ def validate_device(device_name: str) -> None:
             )
 
 
+def resolve_view_selections(values: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand the active count or fraction list in configuration order."""
+    fraction_mode = values["selection_fractions"]
+    count_mode = values["selection_counts"]
+    if not isinstance(fraction_mode, bool) or not isinstance(count_mode, bool):
+        raise SystemExit("selection_fractions and selection_counts must be true or false")
+    if fraction_mode == count_mode:
+        raise SystemExit("Set exactly one of selection_fractions or selection_counts to true")
+    selection_specs: list[dict[str, Any]] = []
+    if count_mode:
+        counts = values["count_options"]
+        if (not isinstance(counts, list) or not counts or
+                any(not isinstance(count, int) or isinstance(count, bool) for count in counts)):
+            raise SystemExit("count_options must be a non-empty list of integers")
+        if len(set(counts)) != len(counts) or any(count < 1 or count > values["views"] for count in counts):
+            raise SystemExit(f"count_options must be unique and between 1 and {values['views']}")
+        selection_specs = [
+            {
+                "selection_mode": "count",
+                "selection_value": count,
+                "selection_count": count,
+                "selection_fraction": count / values["views"],
+            }
+            for count in counts
+        ]
+    else:
+        fractions = values["fraction_options"]
+        if (not isinstance(fractions, list) or not fractions or
+                any(isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+                    for fraction in fractions)):
+            raise SystemExit("fraction_options must be a non-empty list of numbers")
+        fractions = [float(fraction) for fraction in fractions]
+        if len(set(fractions)) != len(fractions):
+            raise SystemExit("fraction_options must not contain duplicates")
+        if any(not math.isfinite(fraction) or not 0 < fraction <= 1 for fraction in fractions):
+            raise SystemExit("every fraction_options value must be finite and in (0, 1]")
+        if any(int(values["views"] * fraction) < 1 for fraction in fractions):
+            raise SystemExit("views * every fraction_options value must select at least one view")
+        values["fraction_options"] = fractions
+        selection_specs = [
+            {
+                "selection_mode": "fraction",
+                "selection_value": fraction,
+                "selection_count": int(values["views"] * fraction),
+                "selection_fraction": fraction,
+            }
+            for fraction in fractions
+        ]
+    return selection_specs
+
+
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -256,53 +307,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
             raise SystemExit(f"{field} must be a positive integer")
     if values["views"] < 2:
         raise SystemExit("views must be at least 2 for augmented TPT")
-    fraction_mode = values["selection_fractions"]
-    count_mode = values["selection_counts"]
-    if not isinstance(fraction_mode, bool) or not isinstance(count_mode, bool):
-        raise SystemExit("selection_fractions and selection_counts must be true or false")
-    if fraction_mode == count_mode:
-        raise SystemExit("Set exactly one of selection_fractions or selection_counts to true")
-    selection_specs: list[dict[str, Any]] = []
-    if count_mode:
-        counts = values["count_options"]
-        if (not isinstance(counts, list) or not counts or
-                any(not isinstance(count, int) or isinstance(count, bool) for count in counts)):
-            raise SystemExit("count_options must be a non-empty list of integers")
-        if len(set(counts)) != len(counts) or any(count < 1 or count > values["views"] for count in counts):
-            raise SystemExit(f"count_options must be unique and between 1 and {values['views']}")
-        selection_specs = [
-            {
-                "selection_mode": "count",
-                "selection_value": count,
-                "selection_count": count,
-                "selection_fraction": count / values["views"],
-            }
-            for count in counts
-        ]
-    else:
-        fractions = values["fraction_options"]
-        if (not isinstance(fractions, list) or not fractions or
-                any(isinstance(fraction, bool) or not isinstance(fraction, (int, float))
-                    for fraction in fractions)):
-            raise SystemExit("fraction_options must be a non-empty list of numbers")
-        fractions = [float(fraction) for fraction in fractions]
-        if len(set(fractions)) != len(fractions):
-            raise SystemExit("fraction_options must not contain duplicates")
-        if any(not math.isfinite(fraction) or not 0 < fraction <= 1 for fraction in fractions):
-            raise SystemExit("every fraction_options value must be finite and in (0, 1]")
-        if any(int(values["views"] * fraction) < 1 for fraction in fractions):
-            raise SystemExit("views * every fraction_options value must select at least one view")
-        values["fraction_options"] = fractions
-        selection_specs = [
-            {
-                "selection_mode": "fraction",
-                "selection_value": fraction,
-                "selection_count": int(values["views"] * fraction),
-                "selection_fraction": fraction,
-            }
-            for fraction in fractions
-        ]
-    values["selection_specs"] = selection_specs
+    values["selection_specs"] = resolve_view_selections(values)
     if not isinstance(values["num_workers"], int) or values["num_workers"] < 0:
         raise SystemExit("num_workers must be a non-negative integer")
     if values["limit"] is not None and (

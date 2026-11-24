@@ -78,6 +78,8 @@ PY
 
 ### 3. 运行 smoke test
 
+Smoke test 的专用脚本、fixture 和专用配置统一放在 `smoke_test/`，所有结果写入 `smoke_test/outputs/<工作流>/`；复用正式评测入口时，通过 `--output-root` 指向该目录。各 guide 的小规模验证命令均遵循此约定。
+
 先用一张 GPU、少量样本验证完整 TPT 管线：
 
 ```bash
@@ -86,10 +88,10 @@ python scripts/2_evaluate_tpt.py \
   --models ViT-B/16 --datasets imagenet-a \
   --devices cuda:0 --seeds 42 --num-workers 0 \
   --views 8 --selection-fraction 0.25 --limit 8 \
-  --output-root /tmp/tpt_smoke
+  --output-root smoke_test/outputs/2_tpt_classification --idea smoke
 ```
 
-成功后会生成 `/tmp/tpt_smoke/seed_42/` 和 `/tmp/tpt_smoke/summary/`。
+结果位于 `smoke_test/outputs/2_tpt_classification/idea_smoke/`，包含 `seed_42/` 和 `summary/`。其他工作流的路径与命令见 [smoke test 目录说明](smoke_test/README.md)及对应 guide；这些小规模结果仅验证流程，不能作为正式实验结论。
 
 ### 4. 运行实验
 
@@ -105,6 +107,7 @@ python scripts/2_evaluate_tpt.py \
 | Data-wise LR TPT | `configs/evaluation/6_datawise_lr_tpt.yaml` | `scripts/6_evaluate_datawise_lr_tpt.py` | `runs/6_datawise_lr_tpt/` |
 | TPT 状态转移统计 | `configs/evaluation/7_tpt_transition_stats.yaml` | `scripts/7_evaluate_tpt_transition_stats.py` | `runs/7_tpt_transition_stats/` |
 | TPT 梯度对齐 | `configs/evaluation/8_tpt_gradient_alignment.yaml` | `scripts/8_evaluate_tpt_gradient_alignment.py` | `runs/8_tpt_gradient_alignment/` |
+| CE Probe Guided TTA | `configs/evaluation/9ce_probe_tta.yaml` | `scripts/9_evaluate_ce_probe_tta.py` | `runs/9ce_probe_tta/` |
 
 Pure CLIP zero-shot（安装后提供 `clip-evaluate` 命令）：
 
@@ -115,6 +118,8 @@ clip-evaluate \
 
 仓库脚本 `python scripts/1_evaluate_clip_zeroshot.py ...` 调用同一实现，参数完全一致。
 Zero-shot 可在 YAML 中设置 `idea`，或临时传入 `--idea <name>`；同名 `idea` 重跑会替换该目录的结果文件，详细规则见 [Pure CLIP Zero-shot](guide/1_clip_zero_test.md)。
+当前 YAML 在四个 ImageNet 变体上使用 seed 42，按“模型 × 数据集 × 全部/分类正确/分类错误”分组分配到 GPU 0–3，输出正确标签的精确排名与累计 Top-m 比例，以及第 m 大预测概率的样本均值与前 m 项均值累和（默认 m=1,…,10）。结果保存为 `rank_distribution.md`、`prediction_probability.md` 和统一颜色柱状图。`--datasets`、`--top-k`、`--devices` 可覆盖默认值；绘图配置为 `configs/visualization/1_clip_zero_shot_plots.json`，支持从保存的 CSV 独立重绘。
+输出按 `<run_root>/<数据集>/<all|correct|incorrect>/<模型>/` 分开，模型目录为 `RN50`、`ViT-B-16`，图表位于各模型的 `plots/`；独立的 `summary/` 保存完整汇总、`overview.md` 索引和全局重绘包。
 
 标准 TPT（64 views、最低熵 10%、Top-1 至 Top-5）：
 
@@ -189,9 +194,20 @@ runs/3_tpt_selection_fraction_ablation/idea_count_ablation_zero_shot/summary/
 - TPT 只更新 prompt 上下文 token；每张测试图像结束后重置。
 - TPT 同时记录更新后的 Top-k 和首次更新前、原图中心裁剪上的 CLIP zero-shot Top-k。
 
+## CE Probe Guided TTA
+
+实验 9 使用带标签的 CE probe 集构造固定的 prompt 参数子空间和方向规则，比较普通 EM、子空间投影、对齐方向筛选和冲突方向翻转四种 TTA 协议。目标样本仅使用 EM 梯度更新，目标标签只用于评估。
+
+```bash
+python scripts/9_evaluate_ce_probe_tta.py \
+  --config configs/evaluation/9ce_probe_tta.yaml
+```
+
+在 YAML 中编辑 `datasets`、`models`、`devices` 和 `seeds`，即可运行选定的组合。结果保存在 `runs/9ce_probe_tta/`；配置验证、完整运行、结果读取和重绘命令见 [CE Probe Guided TTA](guide/9ce_probe_tta.md)。
+
 ## 已记录的 Zero-shot Top-1
 
-下表是 2026-11-18 使用单模板 `a photo of a {}.`、seed `44`、两个模型与四个数据集完成评测时的结果快照。`idea: null` 的运行写入 `runs/1_clip_zero_shot/average_results.md`；设置 `idea: <name>` 后，当前结果位于 `runs/1_clip_zero_shot/idea_<name>/average_results.md`。重跑不会自动改写下表，请以对应运行目录中的 CSV、JSON 和 Markdown 为准。
+下表是 2026-11-18 使用单模板 `a photo of a {}.`、seed `44`、两个模型与四个数据集完成评测时的结果快照。当前版本将准确率汇总写入 `<run_root>/summary/average_results.md`，其中 `<run_root>` 为 `runs/1_clip_zero_shot/` 或设置 `idea` 后的 `runs/1_clip_zero_shot/idea_<name>/`。重跑不会自动改写下表，请以对应运行目录中的 CSV、JSON 和 Markdown 为准。
 
 | 模型 | ImageNet-V2 | ImageNet-A | ImageNet-R | ImageNet-Sketch |
 | --- | ---: | ---: | ---: | ---: |
@@ -224,23 +240,27 @@ runs/3_tpt_selection_fraction_ablation/idea_count_ablation_zero_shot/summary/
 - [准备工作](guide/0_preparation.md)：环境、数据、权重和数据可视化。
 - [Pure CLIP Zero-shot](guide/1_clip_zero_test.md)：协议、smoke test、正式运行和输出。
 - [TPT 图像分类](guide/2_tpt_classification.md)：标准 TPT、参数和结果结构。
-- [TPT Quick Demo](guide/2_tpt_quick_demo.md)：用较小任务逐步验证多 GPU TPT。
 - [TPT Selection Fraction 消融](guide/3_tpt_selection_fraction_ablation.md)：fraction/count、Only origin、Top-k、zero-shot 类别和重绘。
 - [TPT Learning-rate 消融](guide/4_tpt_lr_ablation.md)：固定一步更新，单独扫描 LR 并生成准确率曲线和柱状图。
 - [TPT LR × Steps 消融](guide/5_tpt_lr_steps_ablation.md)：联合扫描 LR 与更新步数，生成逐 LR 曲线、最佳步数和热力图。
 - [Data-wise LR TPT](guide/6_datawise_lr_tpt.md)：逐样本 entropy LR 选择、多步轨迹、逐样本记录、LR 比例与正确率绘图。
 - [TPT 状态转移统计](guide/7_tpt_transition_stats.md)：一步 TPT 前后正确性转移、entropy/监督 CE 转移、多 GPU 调度和柱状图重绘。
 - [TPT 梯度对齐](guide/8_tpt_gradient_alignment.md)：raw gradient 与 AdamW 实际 update 的 T/C 对齐、分组统计和分布图。
+- [CE Probe Guided TTA](guide/9ce_probe_tta.md)：CE probe 子空间、四种 EM 更新协议、多 GPU 调度、结果统计和绘图。
 - [GitHub 同步](guide/github_sync.md)：只同步代码、配置和文档。
 
 ## 目录
 
 ```text
-configs/   # 评测和绘图配置
+configs/   # 正式评测和绘图配置
 data/      # 本地数据，不提交 Git
-guide/     # 复现文档
+guide/     # 运行协议、参数、smoke test、输出和重绘说明
 models/    # 本地 CLIP 权重，不提交 Git
-runs/      # 本地实验输出，不提交 Git
-scripts/   # 评测、绘图和可视化入口
-tests/     # 关键配置、调度、汇总和数值一致性测试
+runs/      # 正式实验输出，不提交 Git
+scripts/   # 正式评测、绘图和可视化入口；smoke test 可复用
+smoke_test/
+  README.md # smoke test 路径约定与 guide 索引
+  *.py      # 专用验证脚本、子进程 fixture；专用配置也放此处
+  outputs/  # 所有 smoke test 的结果，按工作流分目录，不提交 Git
+tests/     # 配置、调度、汇总和数值一致性单元测试
 ```

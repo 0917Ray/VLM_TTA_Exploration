@@ -1,9 +1,8 @@
 # 准备工作
 
-本部分完成
-1. 环境创建
-2. ImageNet Variants 数据集准备和可视化审阅
-3. CLIP 权重准备
+准备评测环境、四个 ImageNet 变体数据集和 CLIP 权重，并检查数据样例。以下命令在仓库根目录执行。
+
+后续实验的 smoke test 专用脚本和 fixture 放在 `smoke_test/`，输出统一放在 `smoke_test/outputs/`；具体命令见各实验 guide。
 
 ## 1. 创建环境
 
@@ -20,7 +19,7 @@ python -m pip install torch==2.9.1 torchvision==0.24.1 \
   --index-url https://download.pytorch.org/whl/cu130
 ```
 
-其他 CUDA 版本或 CPU 环境使用 [PyTorch 官方选择器](https://pytorch.org/get-started/locally/) 给出的命令.
+其他 CUDA 版本或 CPU 环境使用 [PyTorch 官方选择器](https://pytorch.org/get-started/locally/) 给出的命令。
 
 安装项目、OpenAI CLIP 和绘图依赖：
 
@@ -50,9 +49,9 @@ clip-evaluate --help
 ```
 
 预期结果：
-- GPU： `CUDA available: True`
-- `clip-evaluate --help` 应显示 zero-shot 评测参数
 
+- 使用 GPU 时：`CUDA available: True`
+- `clip-evaluate --help` 应显示 zero-shot 评测参数
 
 ## 2. 数据集准备
 
@@ -78,7 +77,6 @@ tar -xf data/downloads/imagenetv2-matched-frequency.tar \
 mv data/raw/imagenetv2/imagenetv2-matched-frequency-format-val/* data/raw/imagenetv2/
 rmdir data/raw/imagenetv2/imagenetv2-matched-frequency-format-val
 ```
-
 
 ### ImageNet-A
 
@@ -136,7 +134,7 @@ mv data/raw/sketch/* data/raw/imagenet-sketch/ &&
 rmdir data/raw/sketch
 ```
 
-解压后确保 (手动移动、增删文件即可) 每个数据集目录下面直接是类别目录（数字或 WNID），图像放在类别目录内. 例如：
+解压后，数据集目录下应直接是类别目录（数字或 WNID），图像位于类别目录内：
 
 ```text
 data/raw/imagenetv2/0/...                 # 1000 个数字类别目录
@@ -147,7 +145,8 @@ data/raw/imagenet-sketch/n01440764/...    # 1000 个 WNID 目录
 
 ### 校验目录
 
-检查：
+检查类别目录数量：
+
 ```bash
 for dataset in imagenetv2 imagenet-a imagenet-r imagenet-sketch; do
   printf '%-18s ' "$dataset"
@@ -156,6 +155,7 @@ done
 ```
 
 预期输出：
+
 ```
 imagenetv2         1000
 imagenet-a         200
@@ -163,10 +163,10 @@ imagenet-r         200
 imagenet-sketch    1000
 ```
 
-
 ## 3. 下载 CLIP 权重
 
-创建目录并下载模型权重
+创建目录并下载模型权重：
+
 ```bash
 mkdir -p models
 python - <<'PY'
@@ -199,7 +199,7 @@ python scripts/0_visualize_datasets.py \
   --config configs/visualization/0_datasets.yaml
 ```
 
-输出位于 `runs/0_dataset_visualizations/<dataset>/contact_sheet.png` 和 `.pdf`.
+输出位于 `runs/0_dataset_visualizations/<dataset>/contact_sheet.png` 和 `.pdf`。
 
 只检查 ImageNet-A：
 

@@ -1,0 +1,54 @@
+data_root: data/raw
+class_index: configs/visualization/imagenet_class_index.json
+class_names: configs/evaluation/imagenet_classes_tpt.json
+model_root: models
+output_root: runs/9ce_probe_tta
+run_name: null  # Automatic timestamp; --run-name can supply a readable experiment name.
+
+# CE labels are used only for these probe samples. Target labels are not used by updates.
+datasets:
+  # - imagenetv2
+  - imagenet-a
+  # - imagenet-r
+  # - imagenet-sketch
+models:
+  - ViT-B/16
+# 每卡同时运行一个 model × dataset × seed × learning_rate × method 任务。
+# 同一 model × dataset × seed 的 probe 只构建一次，缓存供各方法/学习率复用。
+# 每个数据集的全部方法完成后立即汇总统计、绘图，不等待其他数据集。
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+seeds:
+  - 123
+learning_rates:
+  - 0.003
+
+views: 64
+selection_fraction: 0.1
+probe_size: 64
+probe_rank: 8
+# Both must be null to evaluate every image remaining after probe selection.
+eval_limit: null
+limit: null
+alignment_threshold: 0.05
+flip_strength: 1.0
+tta_steps: 1
+weight_decay: 0.01
+optimizer: adamw
+# Project actual constrained-method parameter increments back into the CE probe subspace.
+project_updates: true
+row_normalize: false
+prompt_init: "a photo of a"
+resolution: 224
+methods:
+  - em        # 标准熵最小化，使用完整 EM 梯度更新。
+  - subspace  # 仅使用 CE probe 子空间内的 EM 梯度更新，不判断方向对齐。
+  - aligned   # 仅保留 probe 判定为对齐（有利）方向的 EM 梯度分量。
+  - flip      # 对齐方向正常更新，冲突方向反向更新，中性方向丢弃。
+save_vectors: false
+plot:
+  enabled: true
+  config: configs/visualization/9ce_probe_tta_plots.json

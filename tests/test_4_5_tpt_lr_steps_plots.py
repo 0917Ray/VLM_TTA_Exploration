@@ -28,7 +28,7 @@ class LearningRatePlotsTest(unittest.TestCase):
         for filename, step_count, rate_count, weight_decay, plot_kind, idea in cases:
             config = PROJECT_ROOT / "configs/evaluation" / filename
             with self.subTest(filename=filename), patch.object(
-                sys, "argv", ["evaluate_tpt.py", "--config", str(config)]
+                sys, "argv", ["evaluate_tpt.py", "--config", str(config), "--devices", "cpu"]
             ):
                 args, _ = parse_args()
                 self.assertEqual(len(args.tta_step_values), step_count)
