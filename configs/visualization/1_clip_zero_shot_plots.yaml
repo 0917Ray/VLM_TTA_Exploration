@@ -1,0 +1,33 @@
+enabled: true                  # 是否启用该项绘图
+data: null                     # 输入 CSV 路径；null 通过 CLI 指定
+source: null                   # 数据来源说明；不影响计算
+layout: dataset_task_model     # 目录布局：dataset_task_model 分组保存，flat 平铺保存
+output_root: null              # 图表输出根目录；null 使用脚本推导的位置
+
+metrics:                       # 要绘制的指标，按列表顺序输出
+  - exact                   # 真实标签恰好排在第 k 位的比例
+  - cumulative              # 真实标签位于前 k 名的比例
+  - mean_probability        # 第 k 大预测概率的样本均值
+  - cumulative_probability  # 前 k 大预测概率的均值累和
+color: "#BA6580"
+
+figsize:                       # 画布宽、高，单位英寸
+  - 8.0
+  - 4.8
+dpi: 300                       # 导出分辨率
+pdf: true                      # 是否同时导出 PDF
+transparent: true              # 是否使用透明背景
+bar_width: 0.65                # 柱宽
+face_alpha: 0.5                # 柱面透明度，0 全透明、1 不透明
+edge_alpha: 0.95               # 柱边框透明度
+edge_width: 2.0                # 边框线宽，单位 pt
+spine_width: 2.5               # 坐标轴边框线宽，单位 pt
+font_size: 11                  # 基础字号，单位 pt
+value_labels: true             # 是否显示数值标注
+value_format: "{:.1f}"         # 数值格式；{:.1f} 表示保留一位小数
+
+ylim:                                                                            # 纵轴下限、上限
+  - 0
+  - 110
+grid: true                                                                       # 是否显示网格
+title: "{metric_title}\n{dataset} | {model} | {population_label} (n={samples})"  # 标题模板；\n 换行，花括号字段由脚本填入

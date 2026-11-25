@@ -1,30 +1,31 @@
-data_root: data/raw
-class_index: configs/visualization/imagenet_class_index.json
-class_names: configs/evaluation/imagenet_classes_tpt.json
-model_root: models
-output_root: runs/1_clip_zero_shot
-idea: rank_distribution
+data_root: data/raw                                           # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json     # 构造文本提示所用的类别名称
+model_root: models                                            # 本地 CLIP 权重目录
+output_root: runs/1_clip_zero_shot                            # 正式实验输出根目录；smoke test 用 CLI 指向 smoke_test/outputs/
+idea: rank_distribution                                       # 实验分组名；null 不添加 idea 子目录
+
 datasets:
-  - imagenetv2
-  - imagenet-a
-  - imagenet-r
-  - imagenet-sketch
+  - imagenetv2           # ImageNet-V2 测试集
+  - imagenet-a           # 自然对抗图像
+  - imagenet-r           # 艺术与风格化图像
+  - imagenet-sketch      # 素描图像
 models:
-  - RN50
-  - ViT-B/16
-batch_size: 512
-num_workers: 12
+  - RN50                 # ResNet-50 图像编码器
+  - ViT-B/16             # ViT-Base，16×16 patch
+batch_size: 512                    # 每批图像数；显存不足时调小
+
+num_workers: 12                    # 数据加载子进程数；0 表示主进程加载
 devices:
   - cuda:0
   - cuda:1
   - cuda:2
   - cuda:3
-prompt_template: "a photo of a {}."
+prompt_template: a photo of a {}.  # 类别提示模板；{} 替换为类别名称
 seeds:
-  # Deterministic zero-shot preprocessing needs only one seed.
   - 42
-# Shared cutoff for ground-truth ranks and sorted prediction probability means.
-top_k: 10
-plot_config: configs/visualization/1_clip_zero_shot_plots.json
-limit: null
-log_file: run.log
+top_k: 10                          # 真实标签排名和排序预测概率的共同统计上限
+
+plot_config: configs/visualization/1_clip_zero_shot_plots.yaml  # 绘图使用的样式配置
+limit: null                                                     # 每个数据集的样本上限；null 使用全部样本
+log_file: run.log                                               # 运行日志文件名

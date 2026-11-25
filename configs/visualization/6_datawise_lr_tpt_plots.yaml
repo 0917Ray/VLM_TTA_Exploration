@@ -1,0 +1,66 @@
+enabled: true                  # 是否启用该项绘图
+
+data:
+  evaluation_config: ../evaluation/6_datawise_lr_tpt.yaml  # 用于推导结果路径的评测配置，相对本文件目录
+  accuracy: null                                           # 准确率数据路径；null 从评测配置推导
+  distribution: null                                       # 分布数据路径；null 从评测配置推导
+  source: null                                             # 数据来源说明；不影响计算
+
+figure:
+  figsize:                       # 画布宽、高，单位英寸
+    - 9.5
+    - 5.2
+  dpi: 300                       # 导出分辨率
+  transparent: true              # 是否使用透明背景
+  title_pad: 30                  # 标题与图像之间的距离，单位 pt
+
+bars:
+  group_width: 0.76              # 每组柱子的总宽度
+  face_alpha: 0.5                # 柱面透明度，0 全透明、1 不透明
+  edge_alpha: 0.95               # 柱边框透明度
+  edge_width: 1.8                # 边框线宽，单位 pt
+
+errorbar:
+  enabled: true                  # 是否显示误差棒
+  color: "#3A3D42"
+  alpha: 0.82                    # 透明度，0 全透明、1 不透明
+  linewidth: 1.05                # 线宽，单位 pt
+  capsize: 3.0                   # 误差棒端帽长度，单位 pt
+
+value_labels:
+  accuracy: true                 # 准确率图是否显示数值
+  distribution: true             # 分布图是否显示数值
+  format: "{:.1f}"               # 数值格式
+  fontsize: 8.0                  # 字号，单位 pt
+
+axis:
+  accuracy_ylim:                 # 准确率纵轴下限、上限
+    - 0
+    - 110
+  distribution_ylim:             # 分布百分比纵轴下限、上限
+    - 0
+    - 110
+  grid: true                     # 是否显示网格
+  x_tick_rotation: 0             # 横轴刻度文字旋转角度
+
+spines:
+  linewidth: 2.2                 # 线宽，单位 pt
+  color: "#3A3D42"
+
+legend:
+  location: upper center         # 图例位置
+  anchor:                        # 图例锚点的横、纵坐标
+    - 0.5
+    - 1.02
+  columns: 3                     # 图例列数
+
+colors:                        # 配色，按类别或指标顺序使用
+  - "#4F7C65"
+  - "#A75B73"
+  - "#4C78A8"
+  - "#8F6AAE"
+  - "#D08C3F"
+
+output:
+  pdf: true                      # 是否同时导出 PDF
+  directory: null                # 输出目录；null 从评测配置推导

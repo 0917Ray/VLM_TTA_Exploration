@@ -4,7 +4,7 @@
 
 ## 1. 配置
 
-评测配置：[5_tpt_lr_steps_ablation.yaml](../configs/evaluation/5_tpt_lr_steps_ablation.yaml)；绘图配置：[5_tpt_lr_steps_ablation_plots.json](../configs/visualization/5_tpt_lr_steps_ablation_plots.json)。当前扫描 7 个 LR × 1–10 步，`weight_decay: 0.05`，输出到 `runs/5_tpt_lr_steps_ablation/idea_lr_steps/`。
+评测配置：[5_tpt_lr_steps_ablation.yaml](../configs/evaluation/5_tpt_lr_steps_ablation.yaml)；绘图配置：[5_tpt_lr_steps_ablation_plots.yaml](../configs/visualization/5_tpt_lr_steps_ablation_plots.yaml)。当前扫描 7 个 LR × 1–10 步，`weight_decay: 0.05`，输出到 `runs/5_tpt_lr_steps_ablation/idea_lr_steps/`。
 
 总任务数为模型 × 数据集 × 筛选设置 × LR × steps × seed，每张 GPU 同时执行一个任务。LR/steps 列表必须非空、无重复且为正数，steps 为整数；`weight_decay` 必须有限且非负。配置优先级为默认值 < YAML < CLI，CLI 不改写 YAML。
 
@@ -53,14 +53,14 @@ Top-1/Top-5 的折线、柱状图和热力图共用各系列 `color`，默认分
 
 ```bash
 python scripts/5_plot_tpt_lr_steps_ablation.py \
-  --config configs/visualization/5_tpt_lr_steps_ablation_plots.json
+  --config configs/visualization/5_tpt_lr_steps_ablation_plots.yaml
 ```
 
 评测时通过 CLI 改过输出路径或 idea，应显式指定：
 
 ```bash
 python scripts/5_plot_tpt_lr_steps_ablation.py \
-  --config configs/visualization/5_tpt_lr_steps_ablation_plots.json \
+  --config configs/visualization/5_tpt_lr_steps_ablation_plots.yaml \
   --data /path/to/run/summary/selection_fraction_chart_data.csv \
   --output-dir /path/to/run/summary/lr_steps_plots
 ```

@@ -71,9 +71,14 @@ def model_directory(model: str) -> str:
 
 def load_plot_config(path: Path) -> dict:
     with path.open(encoding="utf-8") as stream:
-        override = json.load(stream)
+        if path.suffix.lower() == ".json":
+            override = json.load(stream)
+        else:
+            import yaml
+
+            override = yaml.safe_load(stream)
     if not isinstance(override, dict):
-        raise ValueError("Plot config must be a JSON object")
+        raise ValueError("Plot config must be a mapping")
     unknown = set(override) - set(DEFAULT_CONFIG)
     if unknown:
         raise ValueError(f"Unknown plot config keys: {', '.join(sorted(unknown))}")

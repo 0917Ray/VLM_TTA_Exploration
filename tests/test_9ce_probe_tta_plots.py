@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ce_probe_plots", ROOT / "scripts/9_plot_ce_probe_tta.py")
 plots = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plots)
-CONFIG = ROOT / "configs/visualization/9ce_probe_tta_plots.json"
+CONFIG = ROOT / "configs/visualization/9ce_probe_tta_plots.yaml"
 
 
 def summary_rows():

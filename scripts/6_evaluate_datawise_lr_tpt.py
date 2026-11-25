@@ -81,7 +81,7 @@ DEFAULTS: dict[str, Any] = {
     "log_file": "run.log",
     "plot": {
         "enabled": True,
-        "config": "configs/visualization/6_datawise_lr_tpt_plots.json",
+        "config": "configs/visualization/6_datawise_lr_tpt_plots.yaml",
     },
 }
 

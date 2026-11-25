@@ -4,7 +4,7 @@
 
 ## 1. 配置
 
-评测配置：[3_tpt_selection_fraction_ablation.yaml](../configs/evaluation/3_tpt_selection_fraction_ablation.yaml)；绘图配置：[3_tpt_selection_fraction_plots.json](../configs/visualization/3_tpt_selection_fraction_plots.json)。当前评测使用 64 views、count `1–10`，额外加入 Only origin，记录到 Top-10，并自动绘图。
+评测配置：[3_tpt_selection_fraction_ablation.yaml](../configs/evaluation/3_tpt_selection_fraction_ablation.yaml)；绘图配置：[3_tpt_selection_fraction_plots.yaml](../configs/visualization/3_tpt_selection_fraction_plots.yaml)。当前评测使用 64 views、count `1–10`，额外加入 Only origin，记录到 Top-10，并自动绘图。
 
 ## 2. 筛选设置
 
@@ -15,7 +15,7 @@
 | Count | `selection_counts: true`，使用 `count_options` | 非空、唯一整数，位于 `[1, views]` | `--selection-counts 1 2 3 4 5` |
 | Fraction | `selection_fractions: true`，使用 `fraction_options` | 非空、唯一，位于 `(0, 1]`，且 `int(views × fraction) ≥ 1` | `--selection-fractions 0.02 0.04 0.06 0.08 0.1` |
 
-Fraction 模式实际选择 `int(views × fraction)` 个视图；CLI 自动切换模式。切换到 fraction 后，绘图 JSON 的 `data.x_column` 改为 `selection_percent`，标题和 `axis.xlabel` 同步改为百分比；count 模式使用 `selection_count`。
+Fraction 模式实际选择 `int(views × fraction)` 个视图；CLI 自动切换模式。切换到 fraction 后，绘图 YAML 的 `data.x_column` 改为 `selection_percent`，标题和 `axis.xlabel` 同步改为百分比；count 模式使用 `selection_count`。
 
 保留增广扫描并加入原图基线：
 
@@ -50,19 +50,31 @@ python scripts/3_evaluate_tpt_selection_ablation.py \
 
 ## 5. 绘图与重绘
 
-自动绘图由评测 YAML 的 `plot.enabled` 和 `plot.config` 控制；绘制哪些 Top-N 由 JSON 的 `data.series` 决定，例如只画 Top-1、Top-3、Top-5：
+自动绘图由评测 YAML 的 `plot.enabled` 和 `plot.config` 控制；绘制哪些 Top-N 由 YAML 的 `data.series` 决定，例如只画 Top-1、Top-3、Top-5：
 
-```json
-"series": [
-  {"column": "top1_accuracy_percent", "error_column": "top1_std_percent", "label": "Top-1", "color": "#4F7C65", "marker": "o"},
-  {"column": "top3_accuracy_percent", "error_column": "top3_std_percent", "label": "Top-3", "color": "#B5823A", "marker": "D"},
-  {"column": "top5_accuracy_percent", "error_column": "top5_std_percent", "label": "Top-5", "color": "#A75B73", "marker": "s"}
-]
+```yaml
+data:
+  series:
+    - column: top1_accuracy_percent  # 准确率均值字段
+      error_column: top1_std_percent # 标准差字段
+      label: Top-1                   # 图例名称
+      color: "#4F7C65"               # 颜色
+      marker: o                      # 圆形标记
+    - column: top3_accuracy_percent  # 准确率均值字段
+      error_column: top3_std_percent # 标准差字段
+      label: Top-3                   # 图例名称
+      color: "#B5823A"               # 颜色
+      marker: D                      # 菱形标记
+    - column: top5_accuracy_percent  # 准确率均值字段
+      error_column: top5_std_percent # 标准差字段
+      label: Top-5                   # 图例名称
+      color: "#A75B73"               # 颜色
+      marker: s                      # 方形标记
 ```
 
 Zero-shot 使用相同的 Top-N 选择和颜色。
 
-| JSON 字段 | 作用 |
+| YAML 字段 | 作用 |
 | --- | --- |
 | `data.evaluation_config` | 从评测 YAML 的 `output_root`、`idea` 推导输入和输出路径 |
 | `data.model`、`data.dataset` | 选择一组模型和数据集结果 |
@@ -78,7 +90,7 @@ Zero-shot 使用相同的 Top-N 选择和颜色。
 
 ```bash
 python scripts/3_plot_tpt_selection_ablation.py \
-  --config configs/visualization/3_tpt_selection_fraction_plots.json
+  --config configs/visualization/3_tpt_selection_fraction_plots.yaml
 ```
 
 默认读取 `<run_root>/summary/selection_fraction_chart_data.csv`，输出到 `summary/plots/`；`<run_root>` 为 `output_root`，`idea` 非空时追加 `idea_<name>/`。若评测时用 CLI 改过路径，应同步修改绘图配置或使用随图保存的绘图包。

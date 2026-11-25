@@ -1,23 +1,26 @@
-data_root: data/raw
-output_root: runs/0_dataset_visualizations
-class_index: configs/visualization/imagenet_class_index.json
-datasets:
-  - imagenetv2
-  - imagenet-a
-  - imagenet-r
-  - imagenet-sketch
+data_root: data/raw                                           # 本地图像数据根目录
+output_root: runs/0_dataset_visualizations                    # 数据集缩略图的输出根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
 
-num_classes: 10
-rows: 1
-seed: 42
-dpi: 300
-figsize: [15, 3]
-font_size: 10
-title_font_size: 14
-show_title: true
-title_pad: 5
-show_figure_title: false
-figure_title_pad: 8
-border_width: 2.2
-border_color: '#3A3D42'
-pad_inches: 0.05
+datasets:
+  - imagenetv2           # ImageNet-V2 测试集
+  - imagenet-a           # 自然对抗图像
+  - imagenet-r           # 艺术与风格化图像
+  - imagenet-sketch      # 素描图像
+num_classes: 10                # 每个数据集展示的类别数
+rows: 1                        # 类别缩略图的排列行数；每个类别展示一张图像
+seed: 42                       # 抽取展示样本的随机种子
+dpi: 300                       # 导出分辨率
+
+figsize:                       # 画布宽、高，单位英寸
+  - 15
+  - 3
+font_size: 10                  # 类别标题字号，单位 pt
+title_font_size: 14            # 整张图的标题字号，单位 pt
+show_title: true               # 是否显示每个类别的标题
+title_pad: 5                   # 标题与图像之间的距离，单位 pt
+show_figure_title: false       # 是否显示整张图的标题
+figure_title_pad: 8            # 整张图标题的间距，单位 pt
+border_width: 2.2              # 图像边框线宽，单位 pt
+border_color: "#3A3D42"
+pad_inches: 0.05               # 导出时的外边距，单位英寸

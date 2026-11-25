@@ -4,7 +4,7 @@
 
 ## 1. 配置
 
-评测配置：[4_tpt_lr_ablation.yaml](../configs/evaluation/4_tpt_lr_ablation.yaml)；绘图配置：[4_tpt_learning_rate_plots.json](../configs/visualization/4_tpt_learning_rate_plots.json)。当前固定 `tta_steps: 1`、`weight_decay: 0.01`，扫描 10 个 LR，输出到 `runs/4_tpt_lr_ablation/idea_one_step_lr/`。
+评测配置：[4_tpt_lr_ablation.yaml](../configs/evaluation/4_tpt_lr_ablation.yaml)；绘图配置：[4_tpt_learning_rate_plots.yaml](../configs/visualization/4_tpt_learning_rate_plots.yaml)。当前固定 `tta_steps: 1`、`weight_decay: 0.01`，扫描 10 个 LR，输出到 `runs/4_tpt_lr_ablation/idea_one_step_lr/`。
 
 - `learning_rates` 必须为非空、唯一、有限正数列表；单值 `learning_rate` 仍可用，YAML 中二选一。
 - 临时扫描用 `--learning-rates 0.001 0.005 0.01`；单点覆盖用 `--learning-rate 0.005`。
@@ -51,7 +51,7 @@ python scripts/4_evaluate_tpt_lr_ablation.py \
 
 逐任务、汇总和绘图数据均保留筛选设置、LR、steps、weight decay、seed、TPT 与更新前 zero-shot Top-k。`average_results.*` 仅在相同模型/数据集/筛选/LR/steps 内跨 seed 求均值和总体标准差；每次运行使用一个 weight decay。
 
-绘图 JSON 使用 `data.learning_rate: null`（不筛选 LR）、`data.x_column: "learning_rate"`。Zero-shot 为初始 prompt 的标准视图预测，从各 LR 记录汇总后只显示一次。
+绘图 YAML 使用 `data.learning_rate: null`（不筛选 LR）、`data.x_column: "learning_rate"`。Zero-shot 为初始 prompt 的标准视图预测，从各 LR 记录汇总后只显示一次。
 
 折线图的 `value_labels: true` 标注点值；以下配置在 zero-shot 和全部 LR 中标记 Top-1/Top-5 的全局最优点，并列时全部标记，marker 沿用曲线颜色：
 
@@ -67,7 +67,7 @@ python scripts/4_evaluate_tpt_lr_ablation.py \
 
 ```bash
 python scripts/4_plot_tpt_lr_ablation.py \
-  --config configs/visualization/4_tpt_learning_rate_plots.json
+  --config configs/visualization/4_tpt_learning_rate_plots.yaml
 ```
 
 随图保存的数据、配置和脚本可整体移动后重绘，方法见 [绘图包](3_tpt_selection_fraction_ablation.md#6-输出)。

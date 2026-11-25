@@ -28,7 +28,7 @@ $$
 
 ## 2. 配置
 
-评测配置：[9ce_probe_tta.yaml](../configs/evaluation/9ce_probe_tta.yaml)；绘图配置：[9ce_probe_tta_plots.json](../configs/visualization/9ce_probe_tta_plots.json)。
+评测配置：[9ce_probe_tta.yaml](../configs/evaluation/9ce_probe_tta.yaml)；绘图配置：[9ce_probe_tta_plots.yaml](../configs/visualization/9ce_probe_tta_plots.yaml)。
 
 | 字段 | 当前 YAML 值 / 含义 |
 | --- | --- |
@@ -42,7 +42,7 @@ $$
 | `project_updates`、`row_normalize` | `true`、`false`；后者为 SVD 前逐行归一化 CE 梯度 |
 | `methods`、`save_vectors` | 四种方法、`false`（不额外保存梯度矩阵） |
 | `output_root`、`run_name` | `runs/9ce_probe_tta`、`null`（自动时间戳） |
-| `plot.enabled`、`plot.config` | `true`、绘图 JSON 路径 |
+| `plot.enabled`、`plot.config` | `true`、绘图 YAML 路径 |
 
 配置优先级为默认值 < YAML < CLI；相对路径以仓库根目录解析，CLI 不改写 YAML。脚本内置 `eval_limit` 为 `128`，当前 YAML 明确覆盖为 `null`。CLI 的 `--limit`、`--eval-limit` 仅接受整数，取消截断需将 YAML 对应值改回 `null`。
 
@@ -173,7 +173,7 @@ Zero-shot 来自相同目标子集，每个模型/数据集/seed/LR 只计一次
 
 ```bash
 python scripts/9_plot_ce_probe_tta.py \
-  --config configs/visualization/9ce_probe_tta_plots.json \
+  --config configs/visualization/9ce_probe_tta_plots.yaml \
   --summary /path/to/run/dataset_results/imagenet-a/pooled_target_summary.csv
 ```
 

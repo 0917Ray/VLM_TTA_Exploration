@@ -1,21 +1,20 @@
-data_root: data/raw
-class_index: configs/visualization/imagenet_class_index.json
-class_names: configs/evaluation/imagenet_classes_tpt.json
-model_root: models
-output_root: runs/9ce_probe_tta
-run_name: null  # Automatic timestamp; --run-name can supply a readable experiment name.
+data_root: data/raw                                           # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json     # 构造文本提示所用的类别名称
+model_root: models                                            # 本地 CLIP 权重目录
+output_root: runs/9ce_probe_tta                               # 正式实验输出根目录；smoke test 用 CLI 指向 smoke_test/outputs/
+run_name: null                                                # 本次运行名称；null 自动生成时间戳
 
-# CE labels are used only for these probe samples. Target labels are not used by updates.
+# 标签仅用于构建 probe；目标样本标签不参与更新。
+# 同一模型、数据集和 seed 的 probe 只构建一次，供各学习率与方法复用。
+# 每个数据集的全部方法完成后立即汇总、绘图。
 datasets:
-  # - imagenetv2
-  - imagenet-a
-  # - imagenet-r
-  # - imagenet-sketch
+  # - imagenetv2         # ImageNet-V2 测试集
+  - imagenet-a           # 自然对抗图像
+  # - imagenet-r         # 艺术与风格化图像
+  # - imagenet-sketch    # 素描图像
 models:
-  - ViT-B/16
-# 每卡同时运行一个 model × dataset × seed × learning_rate × method 任务。
-# 同一 model × dataset × seed 的 probe 只构建一次，缓存供各方法/学习率复用。
-# 每个数据集的全部方法完成后立即汇总统计、绘图，不等待其他数据集。
+  - ViT-B/16             # ViT-Base，16×16 patch
 devices:
   - cuda:0
   - cuda:1
@@ -23,32 +22,31 @@ devices:
   - cuda:3
 seeds:
   - 123
-learning_rates:
+learning_rates:                # 待评测的学习率；与 learning_rate 二选一
   - 0.003
 
-views: 64
-selection_fraction: 0.1
-probe_size: 64
-probe_rank: 8
-# Both must be null to evaluate every image remaining after probe selection.
-eval_limit: null
-limit: null
-alignment_threshold: 0.05
-flip_strength: 1.0
-tta_steps: 1
-weight_decay: 0.01
-optimizer: adamw
-# Project actual constrained-method parameter increments back into the CE probe subspace.
-project_updates: true
-row_normalize: false
-prompt_init: "a photo of a"
-resolution: 224
-methods:
-  - em        # 标准熵最小化，使用完整 EM 梯度更新。
-  - subspace  # 仅使用 CE probe 子空间内的 EM 梯度更新，不判断方向对齐。
-  - aligned   # 仅保留 probe 判定为对齐（有利）方向的 EM 梯度分量。
-  - flip      # 对齐方向正常更新，冲突方向反向更新，中性方向丢弃。
-save_vectors: false
-plot:
-  enabled: true
-  config: configs/visualization/9ce_probe_tta_plots.json
+views: 64                      # 每张图像的总视图数，包含原始视图
+selection_fraction: 0.1        # 最低熵视图比例；实际数量为 max(1, int(views × 比例))
+probe_size: 64                 # 每个数据集抽取的有标签 probe 样本数
+probe_rank: 8                  # CE 梯度子空间保留的方向数，不超过 probe_size
+eval_limit: null               # 目标评测样本上限；与 limit 都为 null 时使用全部剩余样本
+limit: null                    # 兼容的目标样本上限；与 eval_limit 都为 null 时不限制
+alignment_threshold: 0.05      # 方向对齐分数阈值；介于正负阈值间视为中性
+flip_strength: 1.0             # flip 方法中冲突方向的反向更新倍率
+tta_steps: 1                   # 每张图像的 TPT 更新步数
+weight_decay: 0.01             # 优化器权重衰减系数
+optimizer: adamw               # 更新优化器：adamw 或 sgd
+project_updates: true          # 是否将约束方法的实际参数增量投影回 probe 子空间
+row_normalize: false           # SVD 前是否将每个 probe 的 CE 梯度归一化
+prompt_init: a photo of a      # 可训练 context 的初始文本，决定 context token 数
+resolution: 224                # 模型输入图像的边长，单位像素
+methods:                       # 待比较的更新方法；使用相同 probe 和初始预测
+  - em                   # 标准熵最小化，使用完整 EM 梯度
+  - subspace             # 仅使用 probe 子空间内的 EM 梯度
+  - aligned              # 仅保留与 CE 对齐的 EM 梯度分量
+  - flip                 # 保留对齐方向、反转冲突方向、丢弃中性方向
+save_vectors: false            # 是否额外保存梯度或方向向量；会增加磁盘占用
+
+plot:                          # 自动绘图设置
+  enabled: true                                           # 是否在评测后自动绘图
+  config: configs/visualization/9ce_probe_tta_plots.yaml  # 绘图配置路径，相对仓库根目录

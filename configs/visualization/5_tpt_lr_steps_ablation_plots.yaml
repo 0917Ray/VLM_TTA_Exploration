@@ -1,0 +1,62 @@
+enabled: true                  # 是否启用该项绘图
+
+data:
+  evaluation_config: ../evaluation/5_tpt_lr_steps_ablation.yaml  # 用于推导结果路径的评测配置，相对本文件目录
+  model: ViT-B/16                                                # 筛选模型；null 不筛选
+  dataset: imagenet-a                                            # 筛选数据集；null 不筛选
+  selection_count: 1                                             # 筛选所选视图数量；null 不筛选
+  selection_fraction: null                                       # 筛选视图比例；null 不筛选
+  weight_decay: null                                             # 筛选权重衰减系数；null 不筛选
+
+series:                        # 绘制的指标及各自样式
+  - name: top1                                         # 指标的内部名称及输出文件标识
+    column: top1_accuracy_percent                      # 准确率均值字段
+    std_column: top1_std_percent                       # 准确率标准差字段
+    zero_shot_column: zero_shot_top1_accuracy_percent  # zero-shot 准确率均值字段
+    zero_shot_std_column: zero_shot_top1_std_percent   # zero-shot 准确率标准差字段
+    label: Top-1
+    color: "#4F7C65"
+    marker: o                                          # 数据点形状：o 圆、s 方、* 星等
+  - name: top5                                         # 指标的内部名称及输出文件标识
+    column: top5_accuracy_percent                      # 准确率均值字段
+    std_column: top5_std_percent                       # 准确率标准差字段
+    zero_shot_column: zero_shot_top5_accuracy_percent  # zero-shot 准确率均值字段
+    zero_shot_std_column: zero_shot_top5_std_percent   # zero-shot 准确率标准差字段
+    label: Top-5
+    color: "#A75B73"
+    marker: s                                          # 数据点形状：o 圆、s 方、* 星等
+
+figure:
+  figsize:                       # 画布宽、高，单位英寸
+    - 9
+    - 5
+  bar_figsize:                   # 柱状图宽、高，单位英寸
+    - 11
+    - 5
+  heatmap_figsize:               # 热力图宽、高，单位英寸
+    - 8
+    - 5.5
+  dpi: 300                       # 导出分辨率
+  transparent: true              # 是否使用透明背景
+  value_labels: true             # 是否显示数值标注
+  value_format: "{:.1f}"         # 数值格式；{:.1f} 表示保留一位小数
+  value_fontsize: 8.5            # 数值标注字号，单位 pt
+  errorbars: true                # 是否显示误差棒
+  highlight_best: true           # 是否标记最优点
+  heatmap_best_marker_size: 90   # 热力图最优点标记面积，单位 pt²
+
+plots:                         # 选择要生成的图表
+  per_learning_rate: true        # 是否为每个学习率绘制随步数变化的曲线
+  best_steps: true               # 是否绘制各学习率的最优步数
+  best_accuracy: true            # 是否绘制各学习率的最佳准确率
+  heatmaps: true                 # 是否绘制学习率与步数热力图
+
+axis:
+  accuracy_ylim:                 # 准确率纵轴下限、上限
+    - 0
+    - 100
+  grid: true                     # 是否显示网格
+
+output:
+  pdf: true                      # 是否同时导出 PDF
+  directory: null                # 输出目录；null 从评测配置推导

@@ -28,7 +28,7 @@ try:
     import yaml
 except ModuleNotFoundError as error:
     raise SystemExit(
-        "Plotting requires matplotlib and numpy. Install the visualization dependencies."
+        "Plotting requires matplotlib, numpy, and PyYAML. Install the visualization dependencies."
     ) from error
 
 
@@ -185,9 +185,9 @@ def load_config(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         raise FileNotFoundError(f"Plot config does not exist: {config_path}")
     with config_path.open(encoding="utf-8") as stream:
-        config = json.load(stream)
+        config = json.load(stream) if config_path.suffix.lower() == ".json" else yaml.safe_load(stream)
     if not isinstance(config, dict):
-        raise ValueError("Plot config must contain a JSON object")
+        raise ValueError("Plot config must contain a mapping")
     unknown = set(config) - set(DEFAULT_CONFIG)
     if unknown:
         raise ValueError(f"Unknown top-level plot config keys: {', '.join(sorted(unknown))}")
@@ -656,7 +656,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config", type=Path, required=True,
-        help="JSON plot config; paths inside it are relative to the config file.",
+        help="YAML or JSON plot config; paths inside it are relative to the config file.",
     )
     parser.add_argument("--data", type=Path, help="Optional chart-ready CSV override.")
     parser.add_argument("--output-dir", type=Path, help="Optional output directory override.")

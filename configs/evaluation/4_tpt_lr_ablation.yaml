@@ -1,13 +1,14 @@
-data_root: data/raw
-class_index: configs/visualization/imagenet_class_index.json
-class_names: configs/evaluation/imagenet_classes_tpt.json
-model_root: models
-output_root: runs/4_tpt_lr_ablation
-idea: one_step_lr
+data_root: data/raw                                           # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json     # 构造文本提示所用的类别名称
+model_root: models                                            # 本地 CLIP 权重目录
+output_root: runs/4_tpt_lr_ablation                           # 正式实验输出根目录；smoke test 用 CLI 指向 smoke_test/outputs/
+idea: one_step_lr                                             # 实验分组名；null 不添加 idea 子目录
+
 datasets:
-  - imagenet-a
+  - imagenet-a           # 自然对抗图像
 models:
-  - ViT-B/16
+  - ViT-B/16             # ViT-Base，16×16 patch
 devices:
   - cuda:0
   - cuda:1
@@ -17,24 +18,47 @@ seeds:
   # - 11
   - 42
   # - 123
-num_workers: 4
-views: 64
-selection_fractions: false
-fraction_options: [0.1]
-selection_counts: true
-count_options: [1] # [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-augment: true
-only_origin: false
-top_k: 5
-tta_steps: 1
-learning_rates: [0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2]
-weight_decay: 0.01
-prompt_init: "a photo of a"
-resolution: 224
-print_frequency: 100
-limit: null
-log_file: run.log
-plot:
-  enabled: true
-  kind: ablation
-  config: configs/visualization/4_tpt_learning_rate_plots.json
+
+num_workers: 4                 # 数据加载子进程数；0 表示主进程加载
+views: 64                      # 每张图像的总视图数，包含原始视图
+selection_fractions: false     # 按比例选择最低熵视图；与 selection_counts 二选一
+fraction_options:              # 候选比例；仅 selection_fractions 为 true 时生效
+  - 0.1
+selection_counts: true         # 按数量选择最低熵视图；与 selection_fractions 二选一
+count_options:                 # 候选视图数量；仅 selection_counts 为 true 时生效
+  - 1
+  # - 2
+  # - 3
+  # - 4
+  # - 5
+  # - 6
+  # - 7
+  # - 8
+  # - 9
+  # - 10
+augment: true                  # 是否生成随机增强视图
+only_origin: false             # 是否额外评测仅用原始视图更新的对照组
+top_k: 5                       # 记录 Top-1 至 Top-k 分类正确率
+tta_steps: 1                   # 每张图像的更新步数；与 tta_step_options 二选一
+learning_rates:                # 待评测的学习率；与 learning_rate 二选一
+  - 0.0005
+  - 0.001
+  - 0.002
+  - 0.003
+  - 0.005
+  - 0.01
+  - 0.02
+  - 0.05
+  - 0.1
+  - 0.2
+weight_decay: 0.01             # 优化器权重衰减系数
+prompt_init: a photo of a      # 可训练 context 的初始文本，决定 context token 数
+resolution: 224                # 模型输入图像的边长，单位像素
+print_frequency: 100           # 每处理多少张图像记录一次进度
+limit: null                    # 每个数据集的样本上限；null 使用全部样本
+log_file: run.log              # 运行日志文件名
+
+plot:                          # 自动绘图设置
+  enabled: true                                                 # 是否在评测后自动绘图
+  kind: ablation                                                # 绘图类型：ablation 为消融图，lr_steps 为学习率与步数联合图
+  config: configs/visualization/4_tpt_learning_rate_plots.yaml  # 绘图配置路径，相对仓库根目录

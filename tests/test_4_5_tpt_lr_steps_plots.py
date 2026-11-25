@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
@@ -43,10 +45,10 @@ class LearningRatePlotsTest(unittest.TestCase):
             for legacy, steps in ((True, (1,)), (False, (1, 2))):
                 case = root / ("legacy" if legacy else "joint")
                 case.mkdir()
-                source_config = PROJECT_ROOT / ("configs/visualization/4_tpt_learning_rate_plots.json"
+                source_config = PROJECT_ROOT / ("configs/visualization/4_tpt_learning_rate_plots.yaml"
                                                 if legacy else
-                                                "configs/visualization/5_tpt_lr_steps_ablation_plots.json")
-                config = json.loads(source_config.read_text(encoding="utf-8"))
+                                                "configs/visualization/5_tpt_lr_steps_ablation_plots.yaml")
+                config = yaml.safe_load(source_config.read_text(encoding="utf-8"))
                 config["data"]["evaluation_config"] = str(
                     PROJECT_ROOT / ("configs/evaluation/4_tpt_lr_ablation.yaml" if legacy else
                                     "configs/evaluation/5_tpt_lr_steps_ablation.yaml")
@@ -59,8 +61,8 @@ class LearningRatePlotsTest(unittest.TestCase):
                         "best_steps": False,
                         "best_accuracy": False,
                     })
-                config_path = case / "config.json"
-                config_path.write_text(json.dumps(config), encoding="utf-8")
+                config_path = case / "config.yaml"
+                config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
                 fields = [
                     "model", "dataset", "selection_count", "learning_rate", "tta_steps",
                     "average_elapsed_minutes", "top1_accuracy_percent", "top1_std_percent",
@@ -99,6 +101,12 @@ class LearningRatePlotsTest(unittest.TestCase):
                     self.assertTrue((output / "learning_rate_bar.png").is_file())
                 else:
                     self.assertTrue((output / "top1_lr_steps_heatmap.png").is_file())
+                    saved = output / "lr_steps_plots_config.json"
+                    self.assertEqual(json.loads(saved.read_text())["plots"], config["plots"])
+                    self.assertEqual(
+                        importlib.import_module("5_plot_tpt_lr_steps_ablation").load_config(saved)["series"],
+                        config["series"],
+                    )
 
 
 if __name__ == "__main__":

@@ -108,6 +108,8 @@ python scripts/2_evaluate_tpt.py \
 | TPT 状态转移统计 | `configs/evaluation/7_tpt_transition_stats.yaml` | `scripts/7_evaluate_tpt_transition_stats.py` | `runs/7_tpt_transition_stats/` |
 | TPT 梯度对齐 | `configs/evaluation/8_tpt_gradient_alignment.yaml` | `scripts/8_evaluate_tpt_gradient_alignment.py` | `runs/8_tpt_gradient_alignment/` |
 | CE Probe Guided TTA | `configs/evaluation/9ce_probe_tta.yaml` | `scripts/9_evaluate_ce_probe_tta.py` | `runs/9ce_probe_tta/` |
+| TPT Prompt SVD | `configs/evaluation/10_tpt_prompt_svd.yaml` | `scripts/10_evaluate_tpt_prompt_svd.py` | `runs/10_tpt_prompt_svd/` |
+| TPT Prompt 矩阵保存 | `configs/evaluation/11_tpt_prompt_matrix.yaml` | `scripts/11_evaluate_tpt_prompt_matrix.py` | `runs/11_tpt_prompt_matrix/` |
 
 Pure CLIP zero-shot（安装后提供 `clip-evaluate` 命令）：
 
@@ -118,7 +120,7 @@ clip-evaluate \
 
 仓库脚本 `python scripts/1_evaluate_clip_zeroshot.py ...` 调用同一实现，参数完全一致。
 Zero-shot 可在 YAML 中设置 `idea`，或临时传入 `--idea <name>`；同名 `idea` 重跑会替换该目录的结果文件，详细规则见 [Pure CLIP Zero-shot](guide/1_clip_zero_test.md)。
-当前 YAML 在四个 ImageNet 变体上使用 seed 42，按“模型 × 数据集 × 全部/分类正确/分类错误”分组分配到 GPU 0–3，输出正确标签的精确排名与累计 Top-m 比例，以及第 m 大预测概率的样本均值与前 m 项均值累和（默认 m=1,…,10）。结果保存为 `rank_distribution.md`、`prediction_probability.md` 和统一颜色柱状图。`--datasets`、`--top-k`、`--devices` 可覆盖默认值；绘图配置为 `configs/visualization/1_clip_zero_shot_plots.json`，支持从保存的 CSV 独立重绘。
+当前 YAML 在四个 ImageNet 变体上使用 seed 42，按“模型 × 数据集 × 全部/分类正确/分类错误”分组分配到 GPU 0–3，输出正确标签的精确排名与累计 Top-m 比例，以及第 m 大预测概率的样本均值与前 m 项均值累和（默认 m=1,…,10）。结果保存为 `rank_distribution.md`、`prediction_probability.md` 和统一颜色柱状图。`--datasets`、`--top-k`、`--devices` 可覆盖默认值；绘图配置为 `configs/visualization/1_clip_zero_shot_plots.yaml`，支持从保存的 CSV 独立重绘。
 输出按 `<run_root>/<数据集>/<all|correct|incorrect>/<模型>/` 分开，模型目录为 `RN50`、`ViT-B-16`，图表位于各模型的 `plots/`；独立的 `summary/` 保存完整汇总、`overview.md` 索引和全局重绘包。
 
 标准 TPT（64 views、最低熵 10%、Top-1 至 Top-5）：
@@ -205,6 +207,28 @@ python scripts/9_evaluate_ce_probe_tta.py \
 
 在 YAML 中编辑 `datasets`、`models`、`devices` 和 `seeds`，即可运行选定的组合。结果保存在 `runs/9ce_probe_tta/`；配置验证、完整运行、结果读取和重绘命令见 [CE Probe Guided TTA](guide/9ce_probe_tta.md)。
 
+## TPT Prompt SVD
+
+TPT 前后 prompt 奇异值分析支持可学习 context 矩阵与固定类别的完整文本输入矩阵，保存逐样本完整谱、按 seed 随机选取 m 个样本的前 k 项对比图，以及整个数据集的逐 rank 平均对比图：
+
+```bash
+python scripts/10_evaluate_tpt_prompt_svd.py \
+  --config configs/evaluation/10_tpt_prompt_svd.yaml
+```
+
+默认绘图 `m=5`、`k=50`；默认 context 只有 4 个 token，因此实际显示 4 项。`--matrix-scope full_prompt` 切换到完整 77-token 输入矩阵。修改 m/k 或抽样 seed 可以直接从保存的数据重绘；协议和命令见 [TPT Prompt SVD](guide/10_tpt_prompt_svd.md)。
+
+## TPT Prompt 矩阵保存
+
+实验 11 沿用标准 episodic TPT，记录实际优化的 `prompt_learner.ctx` 形状，保存共享初始矩阵和每张图像适应后的矩阵。默认 `a photo of a` 在 RN50、ViT-B/16 中均为 `4 × 512`。
+
+```bash
+python scripts/11_evaluate_tpt_prompt_matrix.py \
+  --config configs/evaluation/11_tpt_prompt_matrix.yaml
+```
+
+配置逐项竖排并附中文注释。同时按 token 分别保存初始/逐样本适应向量，并记录每个 token 的更新量、token 本身及更新向量的两两余弦相似度；已有矩阵可以不重跑 TPT 直接导出。读取方式、样本索引和小规模验证见 [实验 11](guide/11_tpt_prompt_matrix.md)。
+
 ## 已记录的 Zero-shot Top-1
 
 下表是 2026-11-18 使用单模板 `a photo of a {}.`、seed `44`、两个模型与四个数据集完成评测时的结果快照。当前版本将准确率汇总写入 `<run_root>/summary/average_results.md`，其中 `<run_root>` 为 `runs/1_clip_zero_shot/` 或设置 `idea` 后的 `runs/1_clip_zero_shot/idea_<name>/`。重跑不会自动改写下表，请以对应运行目录中的 CSV、JSON 和 Markdown 为准。
@@ -247,12 +271,14 @@ python scripts/9_evaluate_ce_probe_tta.py \
 - [TPT 状态转移统计](guide/7_tpt_transition_stats.md)：一步 TPT 前后正确性转移、entropy/监督 CE 转移、多 GPU 调度和柱状图重绘。
 - [TPT 梯度对齐](guide/8_tpt_gradient_alignment.md)：raw gradient 与 AdamW 实际 update 的 T/C 对齐、分组统计和分布图。
 - [CE Probe Guided TTA](guide/9ce_probe_tta.md)：CE probe 子空间、四种 EM 更新协议、多 GPU 调度、结果统计和绘图。
+- [TPT Prompt SVD](guide/10_tpt_prompt_svd.md)：两种 prompt matrix 的逐点完整谱、随机 m 点对比、全数据均值与独立重绘。
+- [TPT Prompt 矩阵保存](guide/11_tpt_prompt_matrix.md)：实际优化形状、初始/逐样本适应矩阵与读取示例。
 - [GitHub 同步](guide/github_sync.md)：只同步代码、配置和文档。
 
 ## 目录
 
 ```text
-configs/   # 正式评测和绘图配置
+configs/   # 正式评测和绘图 YAML 配置；类别名称与索引保留为 JSON 数据
 data/      # 本地数据，不提交 Git
 guide/     # 运行协议、参数、smoke test、输出和重绘说明
 models/    # 本地 CLIP 权重，不提交 Git
@@ -264,3 +290,5 @@ smoke_test/
   outputs/  # 所有 smoke test 的结果，按工作流分目录，不提交 Git
 tests/     # 配置、调度、汇总和数值一致性单元测试
 ```
+
+`configs/` 中的参数配置统一使用 YAML：对需说明的参数添加中文注释，省略直观字段和重复说明；多值参数逐行列出，注释按块对齐。类别名称、类别索引 JSON 是数据文件；已生成的 JSON 重绘配置仍可使用，读取 YAML 需要 PyYAML。

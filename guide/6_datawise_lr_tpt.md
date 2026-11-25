@@ -107,7 +107,7 @@ python scripts/6_evaluate_datawise_lr_tpt.py \
 
 ## 6. 绘图与重绘
 
-自动绘图使用 [6_datawise_lr_tpt_plots.json](../configs/visualization/6_datawise_lr_tpt_plots.json)。各 seed 和顶层 `summary/plots/<model>_<dataset>/<selection>/` 均生成：
+自动绘图使用 [6_datawise_lr_tpt_plots.yaml](../configs/visualization/6_datawise_lr_tpt_plots.yaml)。各 seed 和顶层 `summary/plots/<model>_<dataset>/<selection>/` 均生成：
 
 | 文件（PNG/PDF） | 内容 |
 | --- | --- |
@@ -118,14 +118,14 @@ python scripts/6_evaluate_datawise_lr_tpt.py \
 
 ```bash
 python scripts/6_plot_datawise_lr_tpt.py \
-  --config configs/visualization/6_datawise_lr_tpt_plots.json
+  --config configs/visualization/6_datawise_lr_tpt_plots.yaml
 ```
 
 重绘指定运行：
 
 ```bash
 python scripts/6_plot_datawise_lr_tpt.py \
-  --config configs/visualization/6_datawise_lr_tpt_plots.json \
+  --config configs/visualization/6_datawise_lr_tpt_plots.yaml \
   --accuracy-data /path/to/run/summary/accuracy_plot_data.csv \
   --distribution-data /path/to/run/summary/lr_distribution_plot_data.csv \
   --output-dir /path/to/run/summary/plots

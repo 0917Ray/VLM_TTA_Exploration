@@ -76,7 +76,7 @@ DEFAULTS: dict[str, Any] = {
     "resolution": 224,
     "methods": list(METHODS),
     "save_vectors": False,
-    "plot": {"enabled": True, "config": "configs/visualization/9ce_probe_tta_plots.json"},
+    "plot": {"enabled": True, "config": "configs/visualization/9ce_probe_tta_plots.yaml"},
 }
 CONFIG_KEYS = set(DEFAULTS) | {"run_name", "idea"}
 PROGRESS_PREFIX = "CE_PROBE_PROGRESS "
@@ -212,7 +212,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
         raise SystemExit("plot.enabled must be true or false")
     if plot["enabled"]:
         if not plot.get("config") or not resolve(plot["config"]).is_file():
-            raise SystemExit("plot.config must point to an existing JSON plot config")
+            raise SystemExit("plot.config must point to an existing YAML or JSON plot config")
         plot["config"] = str(resolve(plot["config"]))
     if values["probe_rank"] > values["probe_size"]:
         raise SystemExit("probe_rank cannot exceed probe_size")

@@ -145,8 +145,17 @@ def render(data_path: Path, config: dict, output: Path) -> list[Path]:
     return paths
 
 
+def load_config(path: Path) -> dict:
+    with path.open(encoding="utf-8") as stream:
+        if path.suffix.lower() == ".json":
+            return json.load(stream)
+        import yaml
+
+        return yaml.safe_load(stream)
+
+
 def export_charts(summary: Path, config_path: Path, output_dir: Path) -> list[Path]:
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config = load_config(config_path)
     charts = aggregate_summary(read_csv(summary))
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -177,7 +186,7 @@ def export_charts(summary: Path, config_path: Path, output_dir: Path) -> list[Pa
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="JSON config; internal paths relative to it")
+    parser.add_argument("--config", type=Path, required=True, help="YAML or JSON config; internal paths relative to it")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--summary", type=Path, help="Run-level pooled_target_summary.csv; aggregate seeds")
     inputs.add_argument("--data", type=Path, help="Chart-ready CSV; redraw without aggregation")
@@ -188,10 +197,10 @@ def main(argv: list[str] | None = None) -> None:
         output_dir = args.output_dir or args.summary.resolve().parent / "plots"
         paths = export_charts(args.summary, config_path, output_dir)
     else:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config = load_config(config_path)
         data_path = args.data or config["data"]["input"]
         if not data_path:
-            parser.error("Provide --summary, --data, or data.input in the JSON config")
+            parser.error("Provide --summary, --data, or data.input in the plot config")
         data_path = Path(data_path)
         if args.data is None and not data_path.is_absolute():
             data_path = config_path.parent / data_path

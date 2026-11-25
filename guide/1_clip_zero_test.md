@@ -4,7 +4,7 @@
 
 ## 1. 配置与协议
 
-评测配置：[1_clip_zero_shot.yaml](../configs/evaluation/1_clip_zero_shot.yaml)；绘图配置：[1_clip_zero_shot_plots.json](../configs/visualization/1_clip_zero_shot_plots.json)。
+评测配置：[1_clip_zero_shot.yaml](../configs/evaluation/1_clip_zero_shot.yaml)；绘图配置：[1_clip_zero_shot_plots.yaml](../configs/visualization/1_clip_zero_shot_plots.yaml)。
 
 当前 YAML 启用四个数据集、`RN50` 和 `ViT-B/16`、seed `42`、`cuda:0–3`，统计到第 10 名；输出位于 `runs/1_clip_zero_shot/idea_rank_distribution/`。脚本内置默认数据集为 ImageNet-A，实际范围以 YAML 和 CLI 为准。
 
@@ -20,7 +20,7 @@
 | `prompt_template` | 必须包含类别名称占位符 `{}` |
 | `seeds` | 默认 `[42]`；无随机增强，多 seed 结果相同，仅用于统一记录格式 |
 | `top_k` | 同时统计排名与概率的前 k 项，默认 `10`；不能超过任一数据集的候选类别数 |
-| `plot_config` | 绘图 JSON 路径，CLI 为 `--plot-config` |
+| `plot_config` | 绘图 YAML 路径，CLI 为 `--plot-config` |
 | `limit`、`log_file` | 每个数据集的样本上限（`null` 为全部）、带时间戳日志的基础名称 |
 
 配置优先级为内置默认值 < YAML < 显式 CLI；相对路径以仓库根目录解析，CLI 不改写 YAML。
@@ -134,7 +134,7 @@ python scripts/1_evaluate_clip_zeroshot.py \
 
 ## 6. 绘图与独立重绘
 
-评测后自动绘图，绘图 JSON 的 `enabled: false` 可关闭。`metrics` 可选上表中的任意子集；默认四类图均输出 PNG/PDF，统一颜色 `#BA6580`。样式参数：`figsize`、`dpi`、`pdf`、`transparent`、`bar_width`、`face_alpha`、`edge_alpha`、`edge_width`、`spine_width`、`font_size`、`value_labels`、`value_format`、`ylim`、`grid`、`title`。
+评测后自动绘图，绘图 YAML 的 `enabled: false` 可关闭。`metrics` 可选上表中的任意子集；默认四类图均输出 PNG/PDF，统一颜色 `#BA6580`。样式参数：`figsize`、`dpi`、`pdf`、`transparent`、`bar_width`、`face_alpha`、`edge_alpha`、`edge_width`、`spine_width`、`font_size`、`value_labels`、`value_format`、`ylim`、`grid`、`title`。
 
 默认标题为 `"{metric_title}\n{dataset} | {model} | {population_label} (n={samples})"`，第一行是上表图名对应的英文指标标题，第二行是数据集/模型/分组/样本数。还支持 `population`、`seed` 占位符；`All samples`、`Correct predictions`、`Incorrect predictions` 分别表示三个分组。
 
@@ -144,7 +144,7 @@ python scripts/1_evaluate_clip_zeroshot.py \
 
 ```bash
 python scripts/1_plot_clip_rank_distribution.py \
-  --config configs/visualization/1_clip_zero_shot_plots.json \
+  --config configs/visualization/1_clip_zero_shot_plots.yaml \
   --data runs/1_clip_zero_shot/idea_rank_distribution/summary/rank_distribution.csv \
   --output-root runs/1_clip_zero_shot/idea_rank_distribution
 ```
@@ -159,4 +159,4 @@ python plot_clip_rank_distribution.py --config rank_distribution_config.json
 
 恢复全部图使用 `summary/plot_bundle/` 中的同名命令；默认输出到运行根目录，复制整个 run 后仍有效。若只移动全局绘图包，追加 `--output-root <新目录>`。
 
-JSON 的 `data`、`output_root` 相对配置文件所在目录解析，CLI `--output-root` 优先；`source` 仅记录来源。独立绘图只需 Python 和 Matplotlib，无需 Torch、CLIP、权重或图像数据。
+配置的 `data`、`output_root` 相对配置文件所在目录解析，CLI `--output-root` 优先；`source` 仅记录来源。独立绘图只需 Python 和 Matplotlib，读取 YAML 配置还需 PyYAML；无需 Torch、CLIP、权重或图像数据。

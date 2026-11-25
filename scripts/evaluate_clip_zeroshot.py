@@ -65,7 +65,7 @@ DEFAULTS = {
     "limit": None,
     "log_file": "run.log",
     "top_k": 10,
-    "plot_config": "configs/visualization/1_clip_zero_shot_plots.json",
+    "plot_config": "configs/visualization/1_clip_zero_shot_plots.yaml",
 }
 
 

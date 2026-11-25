@@ -85,9 +85,9 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 def load_config(path: Path) -> dict[str, Any]:
     with path.open(encoding="utf-8") as stream:
-        override = json.load(stream)
+        override = json.load(stream) if path.suffix.lower() == ".json" else yaml.safe_load(stream)
     if not isinstance(override, dict):
-        raise ValueError("Plot config must contain a JSON object")
+        raise ValueError("Plot config must contain a mapping")
     unknown = set(override) - set(DEFAULT_CONFIG)
     if unknown:
         raise ValueError(f"Unknown plot config keys: {', '.join(sorted(unknown))}")

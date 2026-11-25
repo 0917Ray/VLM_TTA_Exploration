@@ -200,7 +200,7 @@ class CEProbeTTATest(unittest.TestCase):
             args.fixture_wait_for_dataset = "imagenet-a"
             args.fixture_probe_wait_for_dataset = "imagenet-a"
             args.fixture_slots = 0
-            args.plot = {"enabled": True, "config": str(ROOT / "configs/visualization/9ce_probe_tta_plots.json")}
+            args.plot = {"enabled": True, "config": str(ROOT / "configs/visualization/9ce_probe_tta_plots.yaml")}
             tasks = module.build_tasks(args)
             with contextlib.redirect_stdout(io.StringIO()):
                 module.run_jobs(args, tasks, ROOT / "smoke_test/9_task_worker_fixture.py")
