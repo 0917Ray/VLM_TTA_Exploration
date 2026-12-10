@@ -15,6 +15,8 @@ import matplotlib.pyplot as plt
 from PIL import Image, ImageOps, UnidentifiedImageError
 import yaml
 
+from artifact_paths import new_execution, writable
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = PROJECT_ROOT / "configs/visualization/0_datasets.yaml"
@@ -24,8 +26,17 @@ CONFIG_KEYS = {
     "data_root", "output_root", "datasets", "num_classes", "rows", "seed",
     "dpi", "figsize", "font_size", "title_font_size", "border_width",
     "border_color", "pad_inches", "class_index", "show_title", "title_pad",
-    "show_figure_title", "figure_title_pad",
+    "show_figure_title", "figure_title_pad", "publication",
 }
+
+
+def figure_output_path(path: Path) -> Path:
+    """Keep PNG/PDF in sibling format folders, including portable redraw bundles."""
+    path = Path(path)
+    root = path.parent.parent if path.parent.name in {"png", "pdf"} else path.parent
+    destination = root / path.suffix.lower().lstrip(".") / path.name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    return destination
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -85,7 +96,7 @@ def parse_args(argv=None):
         "show_figure_title": True,
         "figure_title_pad": 8,
         "border_width": 2.2,
-        "border_color": "#3A3D42",
+        "border_color": "#283236",
         "pad_inches": 0.12,
     }
     values.update(config)
@@ -157,51 +168,51 @@ def style_axis(axis, image, args):
 
 
 def make_contact_sheet(name: str, root: Path, output: Path, seed: int, args, class_names):
+    """Save the sampled display pixels so future restyling needs no raw dataset."""
+    import csv
+    from publication_style import chart_csv_output
+    from publication_style import copy_plot_asset, PUBLICATION_DEFAULTS
+    from plot_dataset_gallery import render
     selected = sample_categories(root, args["num_classes"], seed)
-    columns = math.ceil(len(selected) / args["rows"])
-    fig, axes = plt.subplots(args["rows"], columns, figsize=args["figsize"], squeeze=False)
-    for axis, (category, path) in zip(axes.flat, selected):
+    bundle = output.parent
+    assets = bundle / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for index, (category, path) in enumerate(selected):
         label = class_names[0].get(category) if name == "imagenetv2" else class_names[1].get(category)
         if label is None:
             raise ValueError(f"No ImageNet class name for {name} category {category}")
-        try:
-            with Image.open(path) as image:
-                style_axis(axis, image, args)
-        except (OSError, UnidentifiedImageError) as error:
-            print(f"[WARNING] Cannot read {path}: {error}", file=sys.stderr)
-            axis.text(0.5, 0.5, f"Unreadable image\n{error}", ha="center", va="center")
-            axis.set_xticks([])
-            axis.set_yticks([])
-        if args["show_title"]:
-            axis.set_title(textwrap.fill(label, width=22), fontsize=args["font_size"],
-                           pad=args["title_pad"])
-    for axis in axes.flat[len(selected):]:
-        axis.axis("off")
-    top = 0.97
-    if args["show_figure_title"]:
-        fig.suptitle(f"{name}: {len(selected)} randomly selected classes",
-                     fontsize=args["title_font_size"], y=top, va="top")
-        top -= (args["title_font_size"] + args["figure_title_pad"]) / (72 * args["figsize"][1])
-    if args["show_title"]:
-        top -= (args["font_size"] + args["title_pad"]) / (72 * args["figsize"][1])
-    row_spacing = 0.18 if args["show_title"] else 0.06
-    cell_width = args["figsize"][0] * 0.94 / columns
-    grid_height = cell_width * (args["rows"] + row_spacing * (args["rows"] - 1))
-    bottom = max(0.04, top - grid_height / args["figsize"][1])
-    fig.subplots_adjust(left=0.03, right=0.97, top=top, bottom=bottom,
-                        hspace=row_spacing, wspace=0.06)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output.with_suffix(".png"), dpi=args["dpi"],
-                bbox_inches="tight", pad_inches=args["pad_inches"])
-    fig.savefig(output.with_suffix(".pdf"), bbox_inches="tight",
-                pad_inches=args["pad_inches"])
-    plt.close(fig)
-    print(f"[SUCCESS] {name}: saved {len(selected)} classes to {output.with_suffix('.png')}")
-    print(f"[SUCCESS] {name}: saved {output.with_suffix('.pdf')}")
+        with Image.open(path) as image:
+            tile = Image.new("RGB", (256, 256), "white")
+            thumbnail = ImageOps.contain(image.convert("RGB"), tile.size)
+            tile.paste(thumbnail, ((256-thumbnail.width)//2, (256-thumbnail.height)//2))
+            asset = assets / f"{index:03d}_{category}.png"
+            tile.save(asset)
+        rows.append({"category": category, "label": label,
+                     "thumbnail": str(asset.relative_to(bundle)), "source": str(path.resolve())})
+    with chart_csv_output(bundle / "gallery_data.csv") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    keys = ("rows", "figsize", "dpi", "font_size", "title_font_size", "show_title", "title_pad",
+            "show_figure_title", "figure_title_pad", "pad_inches")
+    config = {key: args[key] for key in keys}
+    config.update(dataset=name, seed=seed, data={"input": "gallery_data.csv"},
+                  publication={**PUBLICATION_DEFAULTS, **args.get("publication", {})})
+    config_path = bundle / "gallery_config.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+    copy_plot_asset(Path(__file__).with_name("plot_dataset_gallery.py"), bundle / "plot_dataset_gallery.py")
+    paths = render(config_path)
+    print(f"[SUCCESS] {name}: saved {len(selected)} classes and portable gallery bundle to {bundle}")
+    return paths
+
 
 
 def main():
     args = parse_args()
+    args["output_root"] = new_execution(args["output_root"])
+    writable(args["output_root"] / "metadata/resolved_config.yaml").write_text(
+        yaml.safe_dump({k: str(v) if isinstance(v, Path) else v for k, v in args.items()}, sort_keys=False))
     try:
         class_names = load_class_names(args["class_index"])
     except (OSError, ValueError, json.JSONDecodeError) as error:
@@ -215,11 +226,14 @@ def main():
         print(f"[INFO] {name}: selecting {args['num_classes']} classes from {root}", flush=True)
         try:
             make_contact_sheet(
-                name, root, args["output_root"] / name / "contact_sheet.png",
+                name, root, args["output_root"] / name / "plots" / "contact_sheet.png",
                 args["seed"] + index, args, class_names,
             )
         except (OSError, ValueError) as error:
             raise SystemExit(f"[FAIL] {name}: {error}") from error
+    writable(args["output_root"] / "metadata/COMPLETED.json").write_text(
+        json.dumps({"status": "complete"}, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

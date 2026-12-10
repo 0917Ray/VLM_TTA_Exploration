@@ -1,0 +1,49 @@
+# 评测后自动生成独立 JSON 重绘包；改变绘图参数无需重跑模型。
+figure:
+  figsize:
+    - 9.0
+    - 5.4
+  dpi: 160
+bars:
+  width: 0.58
+  face_alpha: 0.52
+  edge_alpha: 0.95
+  edge_width: 2.0
+  colors: ['#9BBEC0', '#4C79A2', '#CC95A1', '#80587E', '#971B49']
+errorbar:
+  metric: variance                       # 按用户定义：mean ± 总体方差，不是标准差
+  color: '#283236'
+  linewidth: 1.1
+  capsize: 4.0
+axis:
+  fontsize: 11
+  x_tick_rotation: 0
+  grid_alpha: 0.22
+spines:
+  linewidth: 2.5
+text:
+  title: ''
+  ylabel: null                         # 非空时覆盖所有指标的纵轴标签
+  ylabels:
+    energy: Delta Energy (E1 − E0)
+    entropy: Delta Entropy (H1 − H0)
+    energy_0: Energy 0 (E0)
+    energy_1: Energy 1 (E1)
+    entropy_0: Entropy 0 (H0)
+    entropy_1: Entropy 1 (H1)
+  value_labels: true
+  format: '.3f'
+output:
+  directory: '.'
+  formats:
+    - png
+    - pdf
+  dpi: 300
+  transparent: true
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

@@ -1,0 +1,116 @@
+enabled: true                  # 是否启用该项绘图
+
+data:
+  evaluation_config: ../evaluation/5_tpt_transition_stats.yaml  # 用于推导结果路径的评测配置，相对本文件目录
+  accuracy: null                                                # 准确率数据路径；null 从评测配置推导
+  loss: null                                                    # 九种 loss 转移数据路径；null 从评测配置推导
+  statistics: null                                              # 详细统计 CSV；null 使用 accuracy 所在目录的 statistics_plot_data.csv
+
+figure:
+  figsize:                       # 画布宽、高，单位英寸
+    - 8.8
+    - 5.2
+  wide_figsize: [18.0, 6.4]       # 九状态柱状图画布
+  heatmap_figsize: [9.0, 8.0]     # 9×4 热力图画布
+  dpi: 300                       # 导出分辨率
+  transparent: true             # 是否使用透明背景
+
+bars:
+  group_width: 0.8               # 每组柱子的总宽度
+  width: 0.68                    # 柱宽
+  face_alpha: 0.52                # 柱面透明度，0 全透明、1 不透明
+  edge_alpha: 0.95               # 柱边框透明度
+  edge_width: 2.0                # 边框线宽，单位 pt
+  value_labels: true             # 是否显示数值标注
+  value_format: "{:.1f}%"        # 数值格式；{:.1f} 表示保留一位小数
+  grouped_value_fontsize: 8.0     # 分组柱状图比例字号
+  value_fontsize: 9.0            # 数值标注字号，单位 pt
+
+errorbar:
+  enabled: true                  # 是否显示误差棒
+  color: "#283236"
+  alpha: 0.82                    # 透明度，0 全透明、1 不透明
+  linewidth: 1.1                 # 线宽，单位 pt
+  capsize: 3.5                   # 误差棒端帽长度，单位 pt
+
+axis:
+  ylabel: Samples (%)
+  ylim:                          # 纵轴下限、上限；null 自动设置
+    - 0
+    - 105
+  grid: true                     # 是否显示网格
+  grid_color: "#DCE3E5"
+  grid_alpha: 0.8                # 网格透明度
+  tick_rotation: 0               # 刻度文字旋转角度
+
+spines:
+  linewidth: 2.5                 # 线宽，单位 pt
+  color: "#283236"
+
+colors:
+  accuracy: ["#9BBEC0", "#971B49", "#80587E", "#4C79A2"]  # CC / CW / WW / WC；所有图固定对应
+  loss: ["#9BBEC0", "#971B49", "#CC95A1", "#971B49", "#9BBEC0", "#7FB1B1", "#971B49", "#9BBEC0", "#999999"]
+  direction: ["#971B49", "#9BBEC0", "#999999"]  # 上升 / 下降 / 持平
+  rates: ["#9BBEC0", "#971B49", "#4C79A2"]      # 纠正 / 损害 / 净增益
+
+heatmap:
+  low_color: "#FFFFFF"
+  high_color: "#004E51"
+  na_color: "#E8E8E8"
+  vmin: 0
+  vmax: 100
+  annotation_fontsize: 10
+  value_format: "{:.1f}%"
+
+legend:
+  enabled: true
+  loc: upper center
+  bbox_to_anchor: [0.5, -0.16]   # 图例放在横轴下方，避开 100% 标注
+  ncol: 4
+  fontsize: 10
+
+annotations:                   # 状态转移的对错标记
+  accuracy:                      # 准确率转移标记
+    enabled: true                  # 是否显示对错标记
+    offset_points: 20.0            # 标记与柱顶的距离，单位 pt
+    marker_size: 18.0              # 对错标记大小，单位 pt
+    symbol_linewidth: 2.4          # 对错符号线宽，单位 pt
+    symbol_color: "#FFFFFF"        # 勾或叉内部线条的颜色
+    cross_color: "#971B49"         # 叉号颜色
+    check_color: "#004E51"         # 勾号颜色
+    transitions:                   # 需要添加符号的状态转移
+      correct_to_wrong: cross        # 预测由正确变错误时使用的符号
+      wrong_to_correct: check        # 预测由错误变正确时使用的符号
+  loss:                          # loss 转移标记
+    enabled: true                  # 是否显示对错标记
+    offset_points: 20.0            # 标记与柱顶的距离，单位 pt
+    marker_size: 18.0              # 对错标记大小，单位 pt
+    symbol_linewidth: 2.4          # 对错符号线宽，单位 pt
+    symbol_color: "#FFFFFF"        # 勾或叉内部线条的颜色
+    cross_color: "#971B49"         # 叉号颜色
+    check_color: "#004E51"         # 勾号颜色
+    transitions:                   # 需要添加符号的状态转移
+      entropy_down_ce_down: check         # 熵和 CE 同时下降时使用的符号
+      entropy_down_ce_up: cross  # 熵下降而 CE 未下降时使用的符号
+
+titles:
+  accuracy: Prediction Correctness Transitions
+  loss: Joint EM / CE Changes (All Samples)
+  rates: Correction, Damage and Net Accuracy Gain
+  em: EM Changes (All Samples)
+  ce: CE Changes (All Samples)
+  em_by_transition: EM Changes Within Prediction Transitions
+  ce_by_transition: CE Changes Within Prediction Transitions
+  cross_within: Joint EM / CE Changes Within Prediction Transitions
+  cross_overall: Joint EM / CE Changes Across All Samples
+
+output:
+  directory: null                # 输出目录；null 从评测配置推导
+  pdf: true                      # 是否同时导出 PDF
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

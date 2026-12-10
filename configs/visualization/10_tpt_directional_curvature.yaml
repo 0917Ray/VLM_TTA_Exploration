@@ -1,0 +1,52 @@
+data:
+  distribution: null           # 传 --run-dir 读取整个 run；或指定配对 JSON/CSV，相对此 YAML 目录
+losses:
+  - EM
+  - CE
+
+difference:
+  enabled: true               # 逐样本 EM 曲率 − CE 曲率；只纳入两者均有效的配对记录
+  xlabel: Directional curvature difference (EM − CE)
+
+figure:
+  figsize:                    # 与实验 9 类似的 All / Initial Correct / Initial Wrong 横向三联图
+    - 15
+    - 4.8
+  dpi: 300
+  transparent: true
+
+histogram:
+  bins: 40                    # 原三图共用分箱；差值图独立分箱，三个面板共用，零点插入边界
+  density: true               # false 显示数量；true 按全部有效样本归一化，不重归一化显示范围内数据
+  alpha: 0.45                 # EM/CE 叠加填充透明度
+  linewidth: 1.2
+  x_quantile_limits:          # 主体分布显示区间；图中标注区间外占比。完整范围设 [0, 1]
+    - 0.005
+    - 0.995
+
+colors:
+  EM: "#004E51"               # 叠加图通过颜色区分 loss
+  CE: "#971B49"
+  positive: "#9BBEC0"         # 单独柱状直方图正区间使用参考图浅青绿
+  negative: "#971B49"
+
+style:
+  spine_color: "#283236"
+  spine_linewidth: 2.0
+  grid_color: "#DCE3E5"
+  grid_alpha: 0.75
+
+text:
+  title: TPT Directional Curvature
+  xlabel: Directional curvature
+
+output:
+  png: true
+  pdf: true
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

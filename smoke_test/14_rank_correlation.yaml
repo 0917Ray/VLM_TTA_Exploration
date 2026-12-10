@@ -1,0 +1,25 @@
+# 执行检查：2 数据集 × 2 seeds × 2 集合大小，2 GPU 动态队列。
+datasets:
+  - imagenet-a
+  - imagenet-r
+models:
+  - ViT-B/16
+devices:
+  - cuda:0
+  - cuda:1
+seeds:
+  - 42
+  - 123
+views:
+  - 4
+  - 8
+tau: 1.0
+limit: 3
+num_workers: 1
+inference_batch_size: 4
+print_frequency: 1
+output_root: smoke_test/outputs/14_entropy_energy_rank_correlation
+run_name: null
+plot:
+  enabled: true
+  config: configs/visualization/14_entropy_energy_rank_correlation.yaml

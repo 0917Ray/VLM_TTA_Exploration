@@ -1,0 +1,51 @@
+# 更新目标：增广并筛选的视图；所有评测 loss、概率和曲率：原图第 0 视图。
+data_root: data/raw
+class_index: configs/visualization/imagenet_class_index.json
+class_names: configs/evaluation/imagenet_classes_tpt.json
+model_root: models
+output_root: runs/10_tpt_directional_curvature
+idea: paired_EM_CE_curvature   # 分组目录；null 不添加 idea 子目录
+run_name: ft32_1_count_2_datasets               # null 自动生成时间戳；同名 run 已存在时拒绝覆盖
+
+datasets:
+  - imagenetv2
+  - imagenet-a
+  # - imagenet-r
+  # - imagenet-sketch
+models:
+  - ViT-B/16
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+seeds:                        # 同模型/数据集/LR 组合按此顺序运行
+  - 123
+losses:                       # 各 loss 独立更新，曲率成对写入同一样本记录
+  - EM                        # 平均预测分布的熵；标准 TPT marginal entropy
+  - CE                        # 各视图真实标签 cross-entropy 的平均值
+
+learning_rates:               # 一步 AdamW 的学习率，决定实际更新方向
+  - 0.003
+step_sizes:                   # 沿单位更新方向的中心差分 L2 距离 h；独立于学习率
+  - 0.003
+precision: float32            # 推荐 FP64；可设 float32，标量 loss 仍用 FP64 计算
+class_batch_size: 64           # 文本编码按类别分块并做梯度检查点；loss 仍覆盖全部候选类别
+
+num_workers: 4                # 每个计算子进程的数据加载 worker 数
+views: 64                     # 原图中心裁剪 + views−1 个增强视图
+selection_fractions: false    # 按比例选择最低熵视图；与 selection_counts 二选一
+fraction_options:             # 候选比例；每个值建立独立任务，64 × 0.1 向下取整为 6
+  - 0.1
+selection_counts: true        # 按数量选择最低熵视图；与 selection_fractions 二选一
+count_options:                # 候选数量；仅 selection_counts 为 true 时生效，范围 1..views
+  - 1                         # 同一设置内所有 loss/步长共用初始筛选索引
+weight_decay: 0.01            # 影响 AdamW 更新方向；不加进被测量的 loss
+prompt_init: a photo of a
+resolution: 224
+print_frequency: 100          # 非交互终端每多少张图像打印进度；至少约30秒检查一次（完成当前图像后）
+limit: null                   # null 全量；smoke test 用 CLI 限制样本数并改输出目录
+
+plot:
+  enabled: true               # 每个子任务完成即在其 plots/ 出图；全体完成后另绘逐 seed / 汇集图
+  config: configs/visualization/10_tpt_directional_curvature.yaml

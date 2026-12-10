@@ -7,7 +7,7 @@ name = "vlm-clip-baseline"
 version = "0.1.0"
 description = "CLIP zero-shot and paired entropy-vs-CE Test-Time Prompt Tuning on ImageNet variants"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.0", "torchvision>=0.15", "Pillow>=9", "PyYAML>=6", "tqdm>=4", "ftfy", "regex", "setuptools>=68,<81"]
+dependencies = ["torch>=2.0", "torchvision>=0.15", "Pillow>=9", "PyYAML>=6", "tqdm>=4", "ftfy", "regex", "setuptools>=68,<81", "scipy>=1.9"]
 
 [project.scripts]
 clip-evaluate = "evaluate_clip_zeroshot:main"
@@ -18,4 +18,4 @@ visualization = ["matplotlib>=3.6", "numpy>=1.23"]
 
 [tool.setuptools]
 package-dir = {"" = "scripts"}
-py-modules = ["evaluate_clip_zeroshot", "plot_clip_rank_distribution"]
+py-modules = ["evaluate_clip_zeroshot", "plot_clip_rank_distribution", "publication_style", "artifact_paths", "output_summaries", "task_outputs"]

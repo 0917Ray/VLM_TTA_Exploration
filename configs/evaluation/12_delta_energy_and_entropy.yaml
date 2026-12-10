@@ -1,0 +1,47 @@
+# 一步 episodic TPT；更新使用筛选增广视图，前后 Energy/Entropy 与预测均使用原图。
+data_root: data/raw
+class_index: configs/visualization/imagenet_class_index.json
+class_names: configs/evaluation/imagenet_classes_tpt.json
+model_root: models
+output_root: runs/12_delta_energy_and_entropy
+idea: top-n-sweap
+run_name: ImageNet-A-ViT-entropy                # null 时自动时间戳；已有同名 run 禁止覆盖
+datasets:
+  # - imagenetv2
+  - imagenet-a
+  # - imagenet-r
+  # - imagenet-sketch
+models:                                # 每个模型独立参与 数据集 × seed × n × 模型 × LR 任务切分
+  # - RN50
+  - ViT-B/16
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+seeds:
+  # - 42
+  - 123
+learning_rates:
+  - 0.003
+metrics:                               # 共用推理与 TPT；可只保留其中一项
+  # - energy
+  - entropy
+tau: 1.0                               # 仅用于 Energy 的 scaling temperature
+n:                                     # 仅选前 n 大类别，各独立处理后平均 n 项；每项 Energy 内仍对全部 K 类求和
+  - 1
+  # - 2
+  - 3
+  # - 4
+  - 5
+views: 64
+selection_fraction: 0.1
+weight_decay: 0.01
+prompt_init: a photo of a
+resolution: 224
+num_workers: 2
+print_frequency: 100
+limit: null
+plot:
+  enabled: true
+  config: configs/visualization/12_delta_energy_and_entropy.yaml

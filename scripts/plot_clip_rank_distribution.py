@@ -2,6 +2,112 @@
 
 from __future__ import annotations
 
+# Output path helpers are embedded to keep this replot bundle standalone.
+"""Shared output contract; inputs and experiment statistics are unaffected.
+
+Plot entrypoints embed these small helpers so saved plotting code stays portable.
+"""
+from publication_style import chart_csv_output
+from publication_style import (PUBLICATION_DEFAULTS, publication_config,
+                               save_publication_figure, copy_plot_asset)
+
+from pathlib import Path
+
+CATEGORIES = frozenset({'metadata', 'logs', 'metrics', 'reports', 'predictions',
+                        'checkpoints', 'plots', 'cache'})
+
+
+def artifact_path(path):
+    """Classify an artifact at its owning scope, without creating directories."""
+    import os
+    path = Path(path)
+    # An already-running legacy scheduler can still launch new child processes.
+    # Its worker CLI explicitly sets this mode until that execution is closed.
+    if os.environ.get('TTA_OUTPUT_LAYOUT') == 'legacy':
+        return path
+    if path.parent.name in CATEGORIES:
+        return path
+    # Bundles and retained arrays are already owned by their purpose directory.
+    if any(part in CATEGORIES for part in path.parent.parts):
+        return path
+    name = path.name
+    if name.endswith('.log'):
+        category = 'logs'
+    elif name in {'report.md', 'summary.md', 'overview.md'}:
+        category = 'reports'
+    elif name in {'probe_state.pt', 'probe_state.pt.tmp'}:
+        category = 'checkpoints'
+    elif (name.startswith(('sample_', 'target_sample_', 'ce_probe_gradient_', 'ce_probe_right_'))
+          or name in {'initial_context.npy', 'adapted_contexts.npy', 'adapted_context_samples.jsonl',
+                      'ce_probe_sample_records.json'}):
+        category = 'predictions'
+    elif (name.endswith(('.yaml', '.yml')) or 'config' in name or 'manifest' in name
+          or path.stem.upper() == path.stem or name in {'provenance.json', 'task_assignments.json',
+              'task_plan.json', 'task_results.json', 'task_result.json', 'delta_energy_rebuild.json',
+              'audit_checks.json', 'migration_report.json', 'delta_direction_audit.json'}):
+        category = 'metadata'
+    else:
+        category = 'metrics'
+    return path.parent / category / name
+
+
+def writable(path):
+    """Prepare only the directory needed by this particular writer."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def read_artifact(path):
+    """Read a categorized result or an explicitly flat, movable plot bundle."""
+    path = Path(path)
+    canonical = artifact_path(path)
+    return canonical if canonical.is_file() else path
+
+
+def artifact_scope(path):
+    """Return the owning task/summary rather than its category directory."""
+    path = Path(path)
+    return path.parent if path.name in CATEGORIES - {'plots'} else path
+
+
+def task_seed_root(seed_root, task):
+    """Convert a scheduler's seed handle into combination/seed ownership."""
+    seed_root = Path(seed_root)
+    return seed_root.parent / task / seed_root.name
+
+
+def task_artifacts(root, filename):
+    """Discover task records in the current layout or explicit legacy layout.
+
+    Never include plot snapshots, summaries, or derived recovery copies.
+    """
+    root = Path(root)
+    current = [p for p in root.rglob(filename)
+               if p.parent.name == 'metadata' and p.parent.parent.name.startswith('seed_')
+               and not any(x in {'partial_summary', 'original_view_summary', 'summary', 'plots', '.plot_history'}
+                           for x in p.relative_to(root).parts)]
+    legacy = list(root.glob('seed_*/*/' + filename))
+    return sorted(set(current + legacy))
+
+
+def new_execution(parent):
+    """Allocate a fresh execution; never replace an earlier run implicitly."""
+    from datetime import datetime
+    path = Path(parent) / ('run_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+    path.mkdir(parents=True, exist_ok=False)
+    return path
+
+
+def latest_execution(parent):
+    """Choose the most recently modified saved execution, including legacy runs."""
+    parent = Path(parent)
+    runs = [p for p in parent.glob('run_*') if (p / 'summary/metrics').is_dir()]
+    if not runs:
+        return parent  # Explicit flat historical inputs remain readable.
+    return max(runs, key=lambda p: p.stat().st_mtime_ns)
+
+
 import argparse
 import csv
 import json
@@ -36,20 +142,20 @@ POPULATION_LABELS = {
 }
 
 
-DEFAULT_CONFIG = {
+DEFAULT_CONFIG = {"publication": dict(PUBLICATION_DEFAULTS),
     "enabled": True,
     "data": None,
     "source": None,
     "layout": "dataset_task_model",
     "output_root": None,
     "metrics": list(METRICS),
-    "color": "#BA6580",
+    "color": "#971B49",
     "figsize": [8.0, 4.8],
     "dpi": 300,
     "pdf": True,
     "transparent": True,
     "bar_width": 0.65,
-    "face_alpha": 0.5,
+    "face_alpha": 0.52,
     "edge_alpha": 0.95,
     "edge_width": 2.0,
     "spine_width": 2.5,
@@ -62,6 +168,15 @@ DEFAULT_CONFIG = {
 }
 
 
+def figure_output_path(path: Path) -> Path:
+    """Keep PNG/PDF in sibling format folders, including portable redraw bundles."""
+    path = Path(path)
+    root = path.parent.parent if path.parent.name in {"png", "pdf"} else path.parent
+    destination = root / path.suffix.lower().lstrip(".") / path.name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    return destination
+
+
 def model_directory(model: str) -> str:
     name = model.replace("/", "-")
     if not name or name in {".", ".."} or any(c in name for c in ("\\", "\0")):
@@ -69,6 +184,7 @@ def model_directory(model: str) -> str:
     return name
 
 
+@publication_config
 def load_plot_config(path: Path) -> dict:
     with path.open(encoding="utf-8") as stream:
         if path.suffix.lower() == ".json":
@@ -127,22 +243,23 @@ def save_plot_snapshot(rows: list[dict], config: dict, output_root: Path,
                        source: Path, *, layout: str, relative_output: str):
     """Save a standalone bundle with only the rows used by its figures."""
     output_root.mkdir(parents=True, exist_ok=True)
-    saved_data = output_root / "rank_distribution_data.csv"
-    with saved_data.open("w", encoding="utf-8", newline="") as stream:
+    saved_data = artifact_path(output_root / "rank_distribution_data.csv")
+    with chart_csv_output(writable(saved_data)) as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     saved_config = {**config, "data": saved_data.name, "layout": layout,
                     "output_root": relative_output, "source": config["source"] or str(source)}
-    (output_root / "rank_distribution_config.json").write_text(
+    (writable(artifact_path(output_root / "rank_distribution_config.json"))).write_text(
         json.dumps(saved_config, indent=2) + "\n", encoding="utf-8"
     )
     saved_script = output_root / "plot_clip_rank_distribution.py"
     if Path(__file__).resolve() != saved_script.resolve():
-        shutil.copy2(__file__, saved_script)
+        copy_plot_asset(__file__, saved_script)
 
 
-def plot_bundle(data_path: Path | None, config_path: Path, output_root: Path) -> list[Path]:
+def plot_bundle(data_path: Path | None, config_path: Path, output_root: Path,
+                *, task_keys: set[tuple[str, str, str]] | None = None) -> list[Path]:
     config_path = config_path.resolve()
     config = load_plot_config(config_path)
     if not config["enabled"]:
@@ -193,18 +310,22 @@ def plot_bundle(data_path: Path | None, config_path: Path, output_root: Path) ->
     edge_color = colors.to_rgba(config["color"], config["edge_alpha"])
     output_root = output_root.resolve()
     if config["layout"] == "dataset_task_model":
-        save_plot_snapshot(rows, config, output_root / "summary/plot_bundle", data_path,
+        save_plot_snapshot(rows, config, output_root / "summary/plots", data_path,
                            layout="dataset_task_model", relative_output="../..")
         task_rows = defaultdict(list)
         for row in rows:
             task_rows[(row["dataset"], row["population"], row["model"])].append(row)
         for (dataset, population, model), selected_rows in task_rows.items():
+            if task_keys is not None and (model, dataset, population) not in task_keys:
+                continue
             save_plot_snapshot(selected_rows, config,
                                output_root / dataset / population / model_directory(model) / "plots",
                                data_path, layout="flat", relative_output=".")
     else:
         save_plot_snapshot(rows, config, output_root, data_path, layout="flat", relative_output=".")
 
+    if task_keys is not None:
+        groups = {key: value for key, value in groups.items() if key[:3] in task_keys}
     context_seeds = defaultdict(set)
     for model, dataset, population, seed in groups:
         context_seeds[(model, dataset, population)].add(seed)
@@ -244,15 +365,15 @@ def plot_bundle(data_path: Path | None, config_path: Path, output_root: Path) ->
                         ax.grid(axis="y", linestyle="--", alpha=0.25)
                     for spine in ax.spines.values():
                         spine.set_linewidth(config["spine_width"])
-                        spine.set_color("#3A3D42")
+                        spine.set_color("#283236")
                     fig.tight_layout()
-                    if config["layout"] == "flat" and len(context_seeds) > 1:
+                    if config["layout"] == "flat" and (len(context_seeds) > 1 or task_keys is not None):
                         stem += f"_{dataset}_{population}_{model_directory(model)}"
                     if len(context_seeds[(model, dataset, population)]) > 1:
                         stem += f"_seed{seed}"
                     for suffix in (["png", "pdf"] if config["pdf"] else ["png"]):
-                        path = figure_root / f"{stem}.{suffix}"
-                        fig.savefig(path, dpi=config["dpi"], transparent=config["transparent"])
+                        path = figure_output_path(figure_root / f"{stem}.{suffix}")
+                        save_publication_figure(fig, path, dpi=config["dpi"], transparent=config["transparent"], config=config)
                         paths.append(path)
                 finally:
                     plt.close(fig)

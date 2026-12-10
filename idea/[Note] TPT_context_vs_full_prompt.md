@@ -208,8 +208,8 @@ full_prompt_class_index: null
 ## 8. 对照代码的位置
 
 - [现有 TPT 实现](../scripts/evaluate_tpt.py)：`PromptLearner.__init__()` 初始化 `ctx` 与固定前后缀；`PromptLearner.forward()` 拼接完整 prompt；`TPTClassifier.__init__()` 冻结全部参数后只开放 `ctx`；`tune_prompt()` 计算熵损失并更新。
-- [SVD 采集入口](../scripts/10_evaluate_tpt_prompt_svd.py)：`prompt_matrix()` 选择可学习部分或完整输入；`evaluate_task()` 每张图像重置参数，并创建只接收 `[model.prompt_learner.ctx]` 的 AdamW。
-- [实验配置](../configs/evaluation/10_tpt_prompt_svd.yaml)：选择 `matrix_scope` 与完整 prompt 的固定类别。
-- [运行和输出说明](../guide/10_tpt_prompt_svd.md)：逐点保存、随机 m 点绘图、全数据均值和独立重绘。
+- [SVD 采集入口](../scripts/11_evaluate_tpt_prompt_svd.py)：`prompt_matrix()` 选择可学习部分或完整输入；`evaluate_task()` 每张图像重置参数，并创建只接收 `[model.prompt_learner.ctx]` 的 AdamW。
+- [实验配置](../configs/evaluation/11_tpt_prompt_svd.yaml)：选择 `matrix_scope` 与完整 prompt 的固定类别。
+- [运行和输出说明](../guide/11_tpt_prompt_svd.md)：逐点保存、随机 m 点绘图、全数据均值和独立重绘。
 
 本笔记用 \(P\) 表示可学习 context，用 \(X_c(P)\) 表示完整输入。已有的 [prompt tuning 笔记](%5BNote%5D%20prompt_tuning.md) 中 \(P\in\mathbb{R}^{m\times d_e}\) 也对应这里的可学习 context。

@@ -1,0 +1,27 @@
+data:
+  distribution: null                # 配对点记录 JSON/CSV；仅重绘，不加载 CLIP/torch
+population_note: ''                  # 部分结果由后处理自动填入标题与 manifest
+points: [probe_plus, adamw]          # 也可加入 center、probe_minus
+metrics:
+  - EM_loss_change
+  - CE_loss_change
+  - original_true_probability_change
+figure:
+  figsize: [15, 4.8]
+  dpi: 300
+histogram:
+  bins: 40
+  x_quantile_limits: [0.005, 0.995]   # 每个 metric/测量点独立范围；三面板共用
+colors:
+  negative: '#971B49'
+  positive: '#9BBEC0'
+output:
+  png: true
+  pdf: true
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

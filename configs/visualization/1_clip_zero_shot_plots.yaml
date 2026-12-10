@@ -9,7 +9,7 @@ metrics:                       # 要绘制的指标，按列表顺序输出
   - cumulative              # 真实标签位于前 k 名的比例
   - mean_probability        # 第 k 大预测概率的样本均值
   - cumulative_probability  # 前 k 大预测概率的均值累和
-color: "#BA6580"
+color: "#971B49"
 
 figsize:                       # 画布宽、高，单位英寸
   - 8.0
@@ -18,7 +18,7 @@ dpi: 300                       # 导出分辨率
 pdf: true                      # 是否同时导出 PDF
 transparent: true              # 是否使用透明背景
 bar_width: 0.65                # 柱宽
-face_alpha: 0.5                # 柱面透明度，0 全透明、1 不透明
+face_alpha: 0.52                # 柱面透明度，0 全透明、1 不透明
 edge_alpha: 0.95               # 柱边框透明度
 edge_width: 2.0                # 边框线宽，单位 pt
 spine_width: 2.5               # 坐标轴边框线宽，单位 pt
@@ -31,3 +31,10 @@ ylim:                                                                           
   - 110
 grid: true                                                                       # 是否显示网格
 title: "{metric_title}\n{dataset} | {model} | {population_label} (n={samples})"  # 标题模板；\n 换行，花括号字段由脚本填入
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

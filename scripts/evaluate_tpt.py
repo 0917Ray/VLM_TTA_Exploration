@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
+from output_summaries import partition_summaries
+from task_outputs import atomic_output, atomic_text
+
+
 import argparse
 import csv
 import importlib
@@ -112,10 +117,12 @@ class Result:
     seed: int
     device: str
     elapsed_minutes: float
+    evaluation_view: str = "original"
+    selection_mode: str = "count"
 
 
 class TPTTransform:
-    """Return the canonical CLIP view followed by stochastic TPT views."""
+    """Row 0 is the original CLIP view for evaluation; others are TPT augmentations."""
 
     def __init__(self, resolution: int, views: int, augment: bool = True):
         normalize = transforms.Normalize(
@@ -290,6 +297,7 @@ def average_entropy(logits: torch.Tensor) -> torch.Tensor:
 
 def tune_prompt(model: TPTClassifier, views: torch.Tensor, optimizer, scaler,
                 selection_fraction: float, tta_steps: int, device: torch.device):
+    """Adapt on selected views; return original-view logits for baseline evaluation."""
     initial_canonical_logits = None
     selected_indices = None
     for _ in range(tta_steps):
@@ -365,9 +373,13 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     learning_rate_group.add_argument("--learning-rates", type=float, nargs="+")
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--prompt-init")
+    parser.add_argument("--prompt-inits", nargs="+")
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--print-frequency", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--plot-kind", choices=("auto", "ablation", "lr_steps"))
+    parser.add_argument("--plot-config", type=Path)
     cli = parser.parse_args()
 
     config_path = resolve_path(cli.config)
@@ -376,6 +388,8 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
         raise SystemExit("Config cannot contain both learning_rate and learning_rates")
     if "tta_steps" in config and "tta_step_options" in config:
         raise SystemExit("Config cannot contain both tta_steps and tta_step_options")
+    if cli.prompt_init is not None and cli.prompt_inits is not None:
+        raise SystemExit("Use either --prompt-init or --prompt-inits")
     if isinstance(config.get("selection_fractions"), list):
         if "fraction_options" in config:
             raise SystemExit("Use either legacy selection_fractions list or fraction_options")
@@ -399,11 +413,15 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     for key in CONFIG_KEYS - {
         "log_file", "device", "seed", "selection_counts", "selection_fractions",
         "fraction_options", "count_options", "only_origin", "augment", "top_k",
-        "tta_steps", "tta_step_options", "learning_rate", "learning_rates",
+        "tta_steps", "tta_step_options", "learning_rate", "learning_rates", "plot",
     }:
         value = getattr(cli, key, None)
         if value is not None:
             values[key] = value
+    if cli.prompt_init is not None:
+        values["prompt_init"] = cli.prompt_init
+    elif cli.prompt_inits is not None:
+        values["prompt_init"] = cli.prompt_inits
     if cli.device is not None:
         values["devices"] = [cli.device]
     if cli.seed is not None:
@@ -555,22 +573,65 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     values["weight_decay"] = float(values["weight_decay"])
     if values["resolution"] < 1 or values["print_frequency"] < 1:
         raise SystemExit("resolution and print_frequency must be positive")
-    if not isinstance(values["prompt_init"], str) or not values["prompt_init"].strip():
-        raise SystemExit("prompt_init must be a non-empty string")
+    prompt_inits = values["prompt_init"]
+    if isinstance(prompt_inits, str):
+        prompt_inits = [prompt_inits]
+    if (not isinstance(prompt_inits, list) or not prompt_inits or
+            any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompt_inits)):
+        raise SystemExit("prompt_init must be a non-empty string or list of non-empty strings")
+    if len(set(prompt_inits)) != len(prompt_inits):
+        raise SystemExit("prompt_init entries must not contain duplicates")
+    values["prompt_init_values"] = prompt_inits
+    values["prompt_init"] = prompt_inits[0]
     if values["limit"] is not None and values["limit"] < 1:
         raise SystemExit("limit must be positive")
     plot = values["plot"]
     if not isinstance(plot, dict) or set(plot) - {"enabled", "kind", "config"}:
         raise SystemExit("plot must contain only enabled, kind, and config")
     plot = {**DEFAULTS["plot"], **plot}
+    if cli.plot is not None:
+        plot["enabled"] = cli.plot
+    if cli.plot_kind is not None:
+        plot["kind"] = cli.plot_kind
+    if cli.plot_config is not None:
+        plot["config"] = cli.plot_config
     if not isinstance(plot["enabled"], bool):
         raise SystemExit("plot.enabled must be true or false")
-    if plot["kind"] not in {"ablation", "lr_steps"}:
-        raise SystemExit("plot.kind must be ablation or lr_steps")
+    if plot["kind"] not in {"auto", "ablation", "lr_steps"}:
+        raise SystemExit("plot.kind must be auto, ablation, or lr_steps")
     if plot["config"] is not None:
         if not isinstance(plot["config"], (str, Path)):
             raise SystemExit("plot.config must be a path or null")
         plot["config"] = resolve_path(plot["config"])
+    selection_axis = "selection_count" if values["selection_count_mode"] else "selection_percent"
+    selection_points = len(values["selection_values"]) + (1 if values["only_origin"] and values["augment"] else 0)
+    varied_axes: list[str] = []
+    if selection_points > 1:
+        varied_axes.append(selection_axis)
+    if len(values["prompt_init_values"]) > 1:
+        varied_axes.append("prompt_init")
+    if len(values["learning_rate_values"]) > 1:
+        varied_axes.append("learning_rate")
+    if len(values["tta_step_values"]) > 1:
+        varied_axes.append("tta_steps")
+    if plot["kind"] == "auto":
+        if set(varied_axes) == {"learning_rate", "tta_steps"}:
+            plot["kind"] = "lr_steps"
+            plot["auto_axis"] = None
+            plot["summary_auto_skip"] = False
+            if cli.plot_config is None and (
+                plot["config"] is None or plot["config"].name == "3_tpt_ablations_plots.yaml"
+            ):
+                plot["config"] = PROJECT_ROOT / "configs/visualization/3_tpt_lr_steps_plots.yaml"
+        else:
+            plot["kind"] = "ablation"
+            plot["summary_auto_skip"] = len(varied_axes) > 1
+            plot["auto_axis"] = varied_axes[0] if len(varied_axes) == 1 else selection_axis
+            if plot["config"] is None:
+                plot["config"] = PROJECT_ROOT / "configs/visualization/3_tpt_ablations_plots.yaml"
+    else:
+        plot["summary_auto_skip"] = False
+        plot["auto_axis"] = varied_axes[0] if len(varied_axes) == 1 else selection_axis
     if plot["enabled"] and plot["config"] is None:
         raise SystemExit("plot.config is required when plot.enabled is true")
     if plot["enabled"] and not plot["config"].is_file():
@@ -584,15 +645,15 @@ def setup_main_logging(output_root: Path, log_file: str) -> tuple[logging.Logger
     log_path = Path(log_file)
     if not log_path.is_absolute():
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        log_path = output_root / log_path.with_name(
+        log_path = artifact_path(output_root / log_path.with_name(
             f"{log_path.stem}_{timestamp}{log_path.suffix or '.log'}"
-        )
+        ))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("tpt")
     logger.handlers.clear()
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    handler = logging.FileHandler(writable(log_path), mode="w", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(processName)s: %(message)s"))
     logger.addHandler(handler)
     logging.captureWarnings(True)
@@ -613,7 +674,7 @@ def setup_worker_logging(log_path: str) -> logging.Logger:
     logger.handlers.clear()
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    handler = logging.FileHandler(writable(log_path), mode="a", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(processName)s: %(message)s"))
     logger.addHandler(handler)
     logging.captureWarnings(True)
@@ -672,12 +733,13 @@ def accumulate_topk_correct(logits: torch.Tensor, labels: torch.Tensor,
     return predictions
 
 
-def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, seed: int,
+def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prompt_init: str, seed: int,
                  selection_fraction: float, learning_rate: float, tta_steps: int,
                  device_name: str, progress_position: int, log_path: str,
                  origin_only_job: bool = False) -> dict:
     logger = setup_worker_logging(log_path)
     args = argparse.Namespace(**serialized_args)
+    args.prompt_init = prompt_init
     device = torch.device(device_name)
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -691,8 +753,8 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, seed
         f"fraction={selection_fraction:.2%}"
     )
     logger.info(
-        "starting %s / %s / seed=%d / %s / lr=%g / steps=%d on %s",
-        model_name, dataset_name, seed, mode_label, learning_rate, tta_steps, device,
+        "starting %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%d on %s",
+        model_name, dataset_name, prompt_init, seed, mode_label, learning_rate, tta_steps, device,
     )
 
     import clip
@@ -811,22 +873,79 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, seed
         seed=seed,
         device=str(device),
         elapsed_minutes=elapsed / 60,
+        selection_mode="count" if args.selection_count_mode else "fraction",
     )
     logger.info(
-        "completed %s / %s / seed=%d / %s / lr=%g / steps=%d: "
+        "completed %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%d: "
         "top1=%.4f%% top5=%.4f%% in %.2f min",
-        model_name, dataset_name, seed,
+        model_name, dataset_name, prompt_init, seed,
         "Only origin" if result.only_origin else mode_label, learning_rate, tta_steps,
         100 * result.top1_accuracy, 100 * result.top5_accuracy, result.elapsed_minutes,
     )
+    # Each worker publishes its own artifacts before taking another queued job.
+    # This remains independent of the parent collecting all futures successfully.
+    del model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    persist_task_outputs(args, result)
     return asdict(result)
+
+
+def persist_task_outputs(args, result: Result) -> Path:
+    from hashlib import sha256
+    from output_summaries import export_rows
+    from task_outputs import complete_task_outputs, write_status
+
+    identity = {key: getattr(result, key) for key in (
+        "model", "dataset", "prompt_init", "selection_fraction", "selection_count",
+        "only_origin", "learning_rate", "tta_steps", "weight_decay", "views",
+    )}
+    digest = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
+    label = f"{result.model.replace('/', '-')}__{result.dataset}__{digest}"
+    root = Path(args.output_root) / f"task_{label}" / f"seed_{result.seed}"
+    write_status(root, "task_result.json", asdict(result))
+    export_rows(root / "metrics/results", [asdict(result)])
+    averages = write_average_results(
+        [result], root, [result.model], [result.dataset],
+        [] if result.only_origin else [result.selection_fraction],
+        [result.learning_rate], [result.tta_steps], [result.prompt_init],
+    )
+    chart = write_selection_fraction_results(averages, root)
+
+    def plot():
+        kind = args.plot["kind"]
+        use_lr_steps = kind == "lr_steps" and not result.only_origin
+        module = importlib.import_module(
+            "3_plot_tpt_lr_steps_ablation" if use_lr_steps else "3_plot_tpt_ablations")
+        # A task chart must show its own identity, even when the run-level style
+        # config selects a different model/dataset for the final comparison.
+        config_source = (PROJECT_ROOT / "configs/visualization/3_tpt_ablations_plots.yaml"
+                         if kind == "lr_steps" and result.only_origin else Path(args.plot["config"]))
+        config = module.load_config(config_source)
+        config["data"].update(model=result.model, dataset=result.dataset)
+        if not use_lr_steps and config["data"].get("x_column") == "auto":
+            preferred = "selection_count" if result.only_origin else args.plot.get("auto_axis")
+            config = module.resolve_auto_config(config, preferred_axis=preferred)
+        for key in ("selection_fraction", "selection_count", "weight_decay",
+                    "learning_rate", "prompt_init", "tta_steps"):
+            if key in config["data"]:
+                config["data"][key] = None
+        # Explicit chart/output paths make the saved config independent of its
+        # former location beside the project's evaluation YAML.
+        config["data"]["evaluation_config"] = None
+        config_path = artifact_path(root / "task_plot_config.json")
+        writable(config_path).write_text(json.dumps(config, indent=2) + "\n")
+        module.generate_plots(config_path, data_path=chart, output_dir=root / "plots")
+
+    complete_task_outputs(root, plot if args.plot["enabled"] else None)
+    return root
 
 
 def write_results(results: list[Result], output_root: Path):
     output_root.mkdir(parents=True, exist_ok=True)
-    with (output_root / "results.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(output_root / "results.json")) as stream:
         json.dump([asdict(result) for result in results], stream, indent=2, ensure_ascii=False)
-    with (output_root / "results.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "results.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(asdict(results[0])))
         writer.writeheader()
         writer.writerows(asdict(result) for result in results)
@@ -835,7 +954,7 @@ def write_results(results: list[Result], output_root: Path):
 def write_average_results(results: list[Result], output_root: Path, models: list[str],
                           datasets: list[str], selection_fractions: list[float],
                           learning_rates: list[float],
-                          tta_steps: list[int]) -> list[dict]:
+                          tta_steps: list[int], prompt_inits: list[str]) -> list[dict]:
     output_root.mkdir(parents=True, exist_ok=True)
     averages = []
 
@@ -844,6 +963,8 @@ def write_average_results(results: list[Result], output_root: Path, models: list
             "idea": group[0].idea,
             "model": group[0].model,
             "dataset": group[0].dataset,
+            "prompt_init": group[0].prompt_init,
+            "selection_mode": group[0].selection_mode,
             "selection_fraction": fraction,
             "selection_count": group[0].selection_count,
             "augment": group[0].augment,
@@ -901,48 +1022,52 @@ def write_average_results(results: list[Result], output_root: Path, models: list
 
     for model_name in models:
         for dataset_name in datasets:
-            for selection_fraction in selection_fractions:
-                for learning_rate in learning_rates:
-                    for steps in tta_steps:
-                        group = [
-                            result for result in results
-                            if (not result.only_origin and result.model == model_name and
-                                result.dataset == dataset_name and
-                                result.selection_fraction == selection_fraction and
-                                result.learning_rate == learning_rate and
-                                result.tta_steps == steps)
-                        ]
-                        if not group:
-                            raise ValueError(
-                                f"Missing results for {model_name}, {dataset_name}, "
-                                f"selection_fraction={selection_fraction}, "
-                                f"learning_rate={learning_rate}, tta_steps={steps}"
-                            )
-                        averages.append(summarize(group, selection_fraction))
+            for prompt_init in prompt_inits:
+                for selection_fraction in selection_fractions:
+                    for learning_rate in learning_rates:
+                        for steps in tta_steps:
+                            group = [
+                                result for result in results
+                                if (not result.only_origin and result.model == model_name and
+                                    result.dataset == dataset_name and
+                                    result.prompt_init == prompt_init and
+                                    result.selection_fraction == selection_fraction and
+                                    result.learning_rate == learning_rate and
+                                    result.tta_steps == steps)
+                            ]
+                            if not group:
+                                raise ValueError(
+                                    f"Missing results for {model_name}, {dataset_name}, prompt={prompt_init!r}, "
+                                    f"selection_fraction={selection_fraction}, "
+                                    f"learning_rate={learning_rate}, tta_steps={steps}"
+                                )
+                            averages.append(summarize(group, selection_fraction))
     if any(result.only_origin for result in results):
         for model_name in models:
             for dataset_name in datasets:
-                for learning_rate in learning_rates:
-                    for steps in tta_steps:
-                        group = [
-                            result for result in results
-                            if (result.only_origin and result.model == model_name and
-                                result.dataset == dataset_name and
-                                result.learning_rate == learning_rate and
-                                result.tta_steps == steps)
-                        ]
-                        if group:
-                            averages.append(summarize(group, 0.0))
-    with (output_root / "average_results.json").open("w", encoding="utf-8") as stream:
+                for prompt_init in prompt_inits:
+                    for learning_rate in learning_rates:
+                        for steps in tta_steps:
+                            group = [
+                                result for result in results
+                                if (result.only_origin and result.model == model_name and
+                                    result.dataset == dataset_name and
+                                    result.prompt_init == prompt_init and
+                                    result.learning_rate == learning_rate and
+                                    result.tta_steps == steps)
+                            ]
+                            if group:
+                                averages.append(summarize(group, 0.0))
+    with atomic_output(artifact_path(output_root / "average_results.json")) as stream:
         json.dump(averages, stream, indent=2, ensure_ascii=False)
     csv_rows = [{**row, "seeds": " ".join(map(str, row["seeds"]))} for row in averages]
-    with (output_root / "average_results.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "average_results.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
         writer.writeheader()
         writer.writerows(csv_rows)
 
     by_key = {
-        (row["model"], row["dataset"], row["selection_fraction"],
+        (row["model"], row["dataset"], row["prompt_init"], row["selection_fraction"],
          row["learning_rate"], row["tta_steps"]): row
         for row in averages
     }
@@ -951,47 +1076,49 @@ def write_average_results(results: list[Result], output_root: Path, models: list
         lines.extend([f"Idea: `{results[0].idea}`", ""])
     lines.extend([
         "Values are mean +/- population standard deviation across seeds.", "",
-        "| Model | Selection fraction | Learning rate | Steps | " + " | ".join(datasets) + " |",
-        "| --- | ---: | ---: | ---: | " + " | ".join("---:" for _ in datasets) + " |",
+        "| Model | Prompt init | Selection fraction | Learning rate | Steps | " + " | ".join(datasets) + " |",
+        "| --- | --- | ---: | ---: | ---: | " + " | ".join("---:" for _ in datasets) + " |",
     ])
     for model_name in models:
-        for selection_fraction in selection_fractions:
-            for learning_rate in learning_rates:
-                for steps in tta_steps:
-                    cells = []
-                    for dataset_name in datasets:
-                        row = by_key[(
-                            model_name, dataset_name, selection_fraction,
-                            learning_rate, steps,
-                        )]
-                        cells.append(
-                            f"{100 * row['average_top1_accuracy']:.4f}% +/- "
-                            f"{100 * row['std_top1_accuracy']:.4f}%"
+        for prompt_init in prompt_inits:
+            for selection_fraction in selection_fractions:
+                for learning_rate in learning_rates:
+                    for steps in tta_steps:
+                        cells = []
+                        for dataset_name in datasets:
+                            row = by_key[(
+                                model_name, dataset_name, prompt_init, selection_fraction,
+                                learning_rate, steps,
+                            )]
+                            cells.append(
+                                f"{100 * row['average_top1_accuracy']:.4f}% +/- "
+                                f"{100 * row['std_top1_accuracy']:.4f}%"
+                            )
+                        lines.append(
+                            f"| {model_name} | {prompt_init} | {100 * selection_fraction:.0f}% | "
+                            f"{learning_rate:g} | {steps} | " + " | ".join(cells) + " |"
                         )
-                    lines.append(
-                        f"| {model_name} | {100 * selection_fraction:.0f}% | "
-                        f"{learning_rate:g} | {steps} | " + " | ".join(cells) + " |"
-                    )
     lines.append("")
     lines.extend([
         "## Average Runtime (minutes)", "",
-        "| Model | Selection fraction | Learning rate | Steps | " + " | ".join(datasets) + " |",
-        "| --- | ---: | ---: | ---: | " + " | ".join("---:" for _ in datasets) + " |",
+        "| Model | Prompt init | Selection fraction | Learning rate | Steps | " + " | ".join(datasets) + " |",
+        "| --- | --- | ---: | ---: | ---: | " + " | ".join("---:" for _ in datasets) + " |",
     ])
     for model_name in models:
-        for selection_fraction in selection_fractions:
-            for learning_rate in learning_rates:
-                for steps in tta_steps:
-                    cells = [
-                        f"{by_key[(model_name, dataset_name, selection_fraction, learning_rate, steps)]['average_elapsed_minutes']:.2f}"
-                        for dataset_name in datasets
-                    ]
-                    lines.append(
-                        f"| {model_name} | {100 * selection_fraction:.0f}% | "
-                        f"{learning_rate:g} | {steps} | " + " | ".join(cells) + " |"
-                    )
+        for prompt_init in prompt_inits:
+            for selection_fraction in selection_fractions:
+                for learning_rate in learning_rates:
+                    for steps in tta_steps:
+                        cells = [
+                            f"{by_key[(model_name, dataset_name, prompt_init, selection_fraction, learning_rate, steps)]['average_elapsed_minutes']:.2f}"
+                            for dataset_name in datasets
+                        ]
+                        lines.append(
+                            f"| {model_name} | {prompt_init} | {100 * selection_fraction:.0f}% | "
+                            f"{learning_rate:g} | {steps} | " + " | ".join(cells) + " |"
+                        )
     lines.append("")
-    (output_root / "average_results.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_text(artifact_path(output_root / "average_results.md"), "\n".join(lines))
     return averages
 
 
@@ -1012,6 +1139,8 @@ def write_selection_fraction_results(averages: list[dict], output_root: Path) ->
             "idea": average["idea"],
             "model": average["model"],
             "dataset": average["dataset"],
+            "prompt_init": average["prompt_init"],
+            "selection_mode": average.get("selection_mode", "count"),
             "selection_fraction": average["selection_fraction"],
             "selection_percent": 100 * average["selection_fraction"],
             "selected_views": average["selected_views"],
@@ -1060,19 +1189,19 @@ def write_selection_fraction_results(averages: list[dict], output_root: Path) ->
             "average_elapsed_minutes": average["average_elapsed_minutes"],
         })
 
-    json_path = output_root / "selection_fraction_results.json"
-    with json_path.open("w", encoding="utf-8") as stream:
+    json_path = artifact_path(output_root / "selection_fraction_results.json")
+    with writable(json_path).open("w", encoding="utf-8") as stream:
         json.dump(rows, stream, indent=2, ensure_ascii=False)
 
     csv_rows = [{**row, "seeds": " ".join(map(str, row["seeds"]))} for row in rows]
-    csv_path = output_root / "selection_fraction_results.csv"
-    with csv_path.open("w", encoding="utf-8", newline="") as stream:
+    csv_path = artifact_path(output_root / "selection_fraction_results.csv")
+    with writable(csv_path).open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
         writer.writeheader()
         writer.writerows(csv_rows)
 
     chart_fields = [
-        "model", "dataset", "selection_fraction", "selection_percent", "selection_count",
+        "model", "dataset", "prompt_init", "selection_mode", "selection_fraction", "selection_percent", "selection_count",
         "learning_rate", "tta_steps", "weight_decay",
         "selected_views", "views", "augment", "only_origin", "top1_accuracy_percent", "top1_std_percent", "top5_accuracy_percent",
         "top5_std_percent", "average_elapsed_minutes",
@@ -1082,8 +1211,8 @@ def write_selection_fraction_results(averages: list[dict], output_root: Path) ->
         if field.startswith(("top", "zero_shot_top")) and
         field.endswith(("_accuracy_percent", "_std_percent"))
     ]))
-    chart_path = output_root / "selection_fraction_chart_data.csv"
-    with chart_path.open("w", encoding="utf-8", newline="") as stream:
+    chart_path = artifact_path(output_root / "selection_fraction_chart_data.csv")
+    with writable(chart_path).open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=chart_fields)
         writer.writeheader()
         writer.writerows({field: row[field] for field in chart_fields} for row in rows)
@@ -1108,7 +1237,7 @@ def write_selection_fraction_results(averages: list[dict], output_root: Path) ->
             f"{row['average_elapsed_minutes']:.2f} |"
         )
     lines.append("")
-    (output_root / "selection_fraction_results.md").write_text(
+    (writable(artifact_path(output_root / "selection_fraction_results.md"))).write_text(
         "\n".join(lines), encoding="utf-8"
     )
     return chart_path
@@ -1116,23 +1245,27 @@ def write_selection_fraction_results(averages: list[dict], output_root: Path) ->
 
 def main():
     args, config_path = parse_args()
+    args.output_root = new_execution(args.output_root)
     logger, _ = setup_main_logging(args.output_root, args.log_file)
+    writable(artifact_path(args.output_root / "resolved_config.yaml")).write_text(
+        yaml.safe_dump(json.loads(json.dumps(vars(args), default=str)), sort_keys=False))
     logger.info("config: %s", config_path)
     logger.info("resolved arguments: %s", vars(args))
 
     ablation_jobs = [
-        (*job, False)
-        for job in product(
-            args.models, args.datasets, args.selection_values,
+        (model_name, dataset_name, prompt_init, fraction, learning_rate, steps, seed, False)
+        for (model_name, dataset_name, prompt_init, fraction, learning_rate, steps, seed) in product(
+            args.models, args.datasets, args.prompt_init_values, args.selection_values,
             args.learning_rate_values, args.tta_step_values, args.seeds,
         )
     ]
     origin_jobs = []
     if args.only_origin and args.augment:
         origin_jobs = [
-            (model_name, dataset_name, 0.0, learning_rate, steps, seed, True)
+            (model_name, dataset_name, prompt_init, 0.0, learning_rate, steps, seed, True)
             for model_name in args.models
             for dataset_name in args.datasets
+            for prompt_init in args.prompt_init_values
             for learning_rate in args.learning_rate_values
             for steps in args.tta_step_values
             for seed in args.seeds
@@ -1159,7 +1292,7 @@ def main():
         seed_log_name = configured_log.with_name(
             f"{configured_log.stem}_{timestamp}{configured_log.suffix or '.log'}"
         )
-        seed_log_paths[seed] = str(seed_root / seed_log_name)
+        seed_log_paths[seed] = str(artifact_path(seed_root / seed_log_name))
 
     serialized_args = vars(args)
     results: list[Result] = []
@@ -1177,6 +1310,7 @@ def main():
     tta_step_order = {
         steps: index for index, steps in enumerate(args.tta_step_values)
     }
+    prompt_order = {prompt: index for index, prompt in enumerate(args.prompt_init_values)}
     spawn_context = multiprocessing.get_context("spawn")
     progress_lock = spawn_context.RLock()
 
@@ -1192,15 +1326,15 @@ def main():
         ]
         futures = {}
         for executor, device_name, device_jobs in zip(executors, devices, assignments):
-            for (model_name, dataset_name, selection_fraction, learning_rate,
+            for (model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
                  tta_steps, seed, origin_only_job) in device_jobs:
                 future = executor.submit(
-                    evaluate_job, serialized_args, model_name, dataset_name, seed,
+                    evaluate_job, serialized_args, model_name, dataset_name, prompt_init, seed,
                     selection_fraction, learning_rate, tta_steps, device_name,
                     devices.index(device_name), seed_log_paths[seed], origin_only_job,
                 )
                 futures[future] = (
-                    model_name, dataset_name, selection_fraction, learning_rate,
+                    model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
                     tta_steps, seed, device_name, origin_only_job,
                 )
 
@@ -1209,6 +1343,7 @@ def main():
             results.append(result)
             results.sort(key=lambda item: (
                 model_order[item.model], dataset_order[item.dataset],
+                prompt_order[item.prompt_init],
                 fraction_order[item.selection_fraction],
                 learning_rate_order[item.learning_rate],
                 tta_step_order[item.tta_steps], seed_order[item.seed]
@@ -1221,7 +1356,7 @@ def main():
                 f"fraction={result.selection_fraction:.2%}"
             )
             print(
-                f"[RESULT] {result.device} {mode_label} lr={result.learning_rate:g} "
+                f"[RESULT] {result.device} prompt={result.prompt_init!r} {mode_label} lr={result.learning_rate:g} "
                 f"steps={result.tta_steps} "
                 f"seed={result.seed} {result.model} {result.dataset}: "
                 f"{result.correct_top1}/{result.samples} "
@@ -1233,24 +1368,35 @@ def main():
     write_results(results, summary_root)
     averages = write_average_results(
         results, summary_root, args.models, args.datasets, args.selection_values,
-        args.learning_rate_values, args.tta_step_values,
+        args.learning_rate_values, args.tta_step_values, args.prompt_init_values,
     )
     chart_data_path = write_selection_fraction_results(averages, summary_root)
     if args.plot["enabled"]:
-        if args.plot["kind"] == "lr_steps":
-            generate_plots = importlib.import_module("5_plot_tpt_lr_steps_ablation").generate_plots
+        if args.plot.get("summary_auto_skip"):
+            message = (
+                "skipping automatic single-axis summary plot because multiple non-(LR, steps) "
+                "ablation axes vary simultaneously; filter a 1D or LR×steps slice in "
+                "configs/visualization/3_tpt_ablations_plots.yaml to plot"
+            )
+            logger.info(message)
+            print(f"[INFO] {message}")
         else:
-            generate_plots = importlib.import_module("3_plot_tpt_selection_ablation").generate_plots
+            if args.plot["kind"] == "lr_steps":
+                generate_plots = importlib.import_module("3_plot_tpt_lr_steps_ablation").generate_plots
+            else:
+                generate_plots = importlib.import_module("3_plot_tpt_ablations").generate_plots
 
-        plot_paths = generate_plots(
-            args.plot["config"], data_path=chart_data_path,
-            output_dir=(summary_root / "lr_steps_plots"
-                        if args.plot["kind"] == "lr_steps"
-                        else summary_root / "plots"),
-        )
-        logger.info("generated plots: %s", ", ".join(map(str, plot_paths)))
+            plot_paths = generate_plots(
+                args.plot["config"], data_path=chart_data_path,
+                output_dir=(summary_root / "plots" / "lr_steps"
+                            if args.plot["kind"] == "lr_steps"
+                            else summary_root / "plots"),
+            )
+            logger.info("generated plots: %s", ", ".join(map(str, plot_paths)))
     logger.info("wrote seed-specific results under %s and summary to %s",
                 args.output_root, summary_root)
+    partition_summaries(args.output_root)
+    writable(artifact_path(args.output_root / "COMPLETED.json")).write_text(json.dumps({"status": "complete"}) + "\n")
     print(f"[INFO] wrote seed-specific TPT results under {args.output_root}")
 
 

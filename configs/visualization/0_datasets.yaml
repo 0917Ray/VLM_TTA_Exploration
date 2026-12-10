@@ -21,6 +21,11 @@ show_title: true               # 是否显示每个类别的标题
 title_pad: 5                   # 标题与图像之间的距离，单位 pt
 show_figure_title: false       # 是否显示整张图的标题
 figure_title_pad: 8            # 整张图标题的间距，单位 pt
-border_width: 2.2              # 图像边框线宽，单位 pt
-border_color: "#3A3D42"
+border_width: 2.5              # 图像边框线宽，单位 pt
+border_color: "#283236"
 pad_inches: 0.05               # 导出时的外边距，单位英寸
+
+publication:
+  transparent: true
+  spine_width: 2.5
+  frame_color: "#283236"

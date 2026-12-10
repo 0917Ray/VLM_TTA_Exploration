@@ -1,0 +1,90 @@
+data:
+  input: chart_data.csv
+  source: ''
+  group_column: group_label
+  series_column: model
+  error_definition: sample standard deviation across seeds (ddof=1); blank for one seed
+figure:
+  figsize:
+    - 7.4
+    - 4.6
+  dpi: 140
+font:
+  family: sans-serif
+  sans_serif:
+    - Arial
+    - Helvetica
+    - DejaVu Sans
+  size: 12
+  title_size: 13
+  label_size: 12
+  tick_size: 11
+  legend_size: 10.5
+colors:
+  dark: '#182024'
+  axis: '#283236'
+  grid: '#DCE3E5'
+bars:
+  group_width: 0.74
+  face_alpha: 0.52
+  edge_alpha: 0.95
+  edge_width: 2.0
+  colors:
+    - '#9BBEC0'
+    - '#4C79A2'
+    - '#CC95A1'
+    - '#80587E'
+    - '#971B49'
+    - '#BE8747'
+    - '#7FB1B1'
+errorbar:
+  enabled: true
+  color: '#283236'
+  alpha: 0.82
+  linewidth: 1.05
+  capsize: 3.2
+  capthick: 1.05
+value_labels:
+  enabled: true
+  format: .4f
+  fontsize: 9.5
+  offset_fraction: 0.035
+axis:
+  target_y_ticks: 6
+  y_minor_subdivisions: 2
+  x_tick_rotation: 0
+  zero_baseline: true
+  ylim: null
+  headroom: 0.28
+grid:
+  major_alpha: 0.8
+  minor_alpha: 0.0
+  major_width: 0.75
+  minor_width: 0.45
+  linestyle: --
+spines:
+  top: true
+  right: true
+  linewidth: 2.5
+  color: '#283236'
+legend:
+  enabled: true
+  loc: upper center
+  frameon: false
+text:
+  title: null
+  xlabel: null
+output:
+  formats:
+    - png
+    - pdf
+  dpi: 300
+  transparent: true
+  filename_suffix: _comparison
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

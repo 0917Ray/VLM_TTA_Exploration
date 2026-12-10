@@ -1,0 +1,133 @@
+enabled: true                  # 是否启用该项绘图
+
+data:
+  evaluation_config: ../evaluation/3_tpt_ablations.yaml  # 用于推导结果路径的评测配置，相对本文件目录
+  source: TPT hyperparameter ablation summary            # 数据来源说明；不影响计算
+  model: null                                            # 筛选模型；null 自动适配（多模型时按 <dataset>/<model>/ 分目录出图）
+  dataset: null                                          # 筛选数据集；null 自动适配（多数据集时按 <dataset>/<model>/ 分目录出图）
+  prompt_init: null                                      # 多维联合扫描时可固定某条提示词切片；null 不筛选
+  selection_count: null                                  # 多维联合扫描时可固定某个视图数切片；null 不筛选
+  selection_fraction: null                               # 多维联合扫描时可固定某个视图比例切片；null 不筛选
+  learning_rate: null                                    # 多维联合扫描时可固定某个学习率切片；null 不筛选
+  tta_steps: null                                        # 多维联合扫描时可固定某个步数切片；null 不筛选
+  weight_decay: null                                     # 筛选权重衰减系数；null 不筛选
+  x_column: auto                                         # auto 自动识别变化的消融维度（selection_count / selection_percent / prompt_init / learning_rate / tta_steps）
+  series:                                                # 绘制的指标及各自样式（x_column 为 prompt_init 时自动扩展为逐提示词 Zero-shot vs TPT 配对柱）
+    - column: top1_accuracy_percent
+      error_column: top1_std_percent
+      label: Top-1
+      color: "#004E51"
+      bar_color: "#9BBEC0"
+      marker: o
+    # - column: top2_accuracy_percent
+    #   error_column: top2_std_percent
+    #   label: Top-2
+    #   color: "#4C79A2"
+    #   marker: o
+    # - column: top3_accuracy_percent
+    #   error_column: top3_std_percent
+    #   label: Top-3
+    #   color: "#BE8747"
+    #   marker: o
+    # - column: top4_accuracy_percent
+    #   error_column: top4_std_percent
+    #   label: Top-4
+    #   color: "#80587E"
+    #   marker: o
+    - column: top5_accuracy_percent
+      error_column: top5_std_percent
+      label: Top-5
+      color: "#971B49"
+      marker: o
+
+figure:
+  figsize:
+    - 9
+    - 5
+  dpi: 300
+  transparent: true
+  spine_width: 2.5
+
+axis:
+  xlabel: auto                 # auto 随横轴维度自动匹配标题；也可显式填自定义文本
+  ylabel: Accuracy (%)
+  ylim:
+    - 0
+    - 100
+  target_y_ticks: 6
+  grid: true
+
+errorbar:
+  enabled: true
+  meaning: population standard deviation across seeds
+
+zero_shot:
+  enabled: true                # prompt_init 类别横轴下会自动关闭并改为逐模板配对绘制 Zero-shot vs TPT
+  label: CLIP zero-shot
+
+legend:
+  enabled: true
+  loc: upper center
+  bbox_to_anchor:
+    - 0.5
+    - 0.99
+  frameon: false
+  ncol: 2
+  columnspacing: 1.4
+  handlelength: 1.8
+
+bar:
+  enabled: true
+  filename: auto               # auto 按消融维度自动命名（如 selection_fraction_bar.png / prompt_init_bar.png / learning_rate_bar.png / tta_steps_bar.png）
+  figsize:
+    - 13
+    - 5
+  title: auto                  # auto 按消融维度自动匹配图标题
+  group_width: 0.72
+  face_alpha: 0.52
+  edge_alpha: 0.95
+  edge_width: 2.0
+  value_labels: true
+  value_format: "{:.1f}"
+  value_fontsize: 8.5
+  value_rotation: 90
+
+line:
+  enabled: true                # prompt_init 类别横轴下会自动关闭折线图，仅输出分组柱状图
+  filename: auto               # auto 按消融维度自动命名
+  figsize:
+    - 9
+    - 5
+  y_min: 30
+  title: auto                  # auto 按消融维度自动匹配图标题
+  linewidth: 2.0
+  line_alpha: 0.92
+  marker_size: 5.5
+  marker_face_alpha: 0.30
+  marker_edge_alpha: 0.95
+  marker_edge_width: 1.35
+  value_labels: true
+  value_format: "{:.1f}"
+  value_fontsize: 8.5
+  value_offset_points: 7.0
+  highlight_best:
+    enabled: false             # auto 识别为 learning_rate 或 tta_steps 消融时会自动开启五角星最优标注
+    columns:
+      - top1_accuracy_percent
+      - top5_accuracy_percent
+    marker: "*"
+    marker_size: 15.0
+    edge_color: "#1F2328"
+    edge_width: 1.2
+
+output:
+  pdf: true
+  bbox_inches: tight
+  pad_inches: 0.04
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

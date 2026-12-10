@@ -1,0 +1,39 @@
+# 固定 CLIP；逐图比较原图 + 随机增广视图的 entropy / energy 升序排名。
+data_root: data/raw
+class_index: configs/visualization/imagenet_class_index.json
+class_names: configs/evaluation/imagenet_classes_tpt.json
+model_root: models
+output_root: runs/14_entropy_energy_rank_correlation
+idea: rank_correlation
+run_name: FULL                          # 自动生成时间戳；禁止覆盖同名执行
+datasets:
+  - imagenetv2
+  - imagenet-a
+  - imagenet-r
+  - imagenet-sketch
+models:
+  - RN50                 # ResNet-50 图像编码器
+  - ViT-B/16             # ViT-Base，16×16 patch
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+seeds:
+  - 42
+  - 66
+  - 123
+views:                                  # 集合总大小，包含 1 个标准原图视图，至少为 2
+  - 16
+  - 32
+  - 64
+tau: 1.0                                # E = -tau * logsumexp(logits / tau)，仅影响 Energy
+prompt_init: a photo of a
+resolution: 224
+inference_batch_size: 32                 # 单图的视图分块推理，控制显存
+num_workers: 2                          # 每个任务各自的数据加载进程数
+print_frequency: 100
+limit: null                             # null 为完整数据集；正整数为前 limit 张图
+plot:
+  enabled: true
+  config: configs/visualization/14_entropy_energy_rank_correlation.yaml

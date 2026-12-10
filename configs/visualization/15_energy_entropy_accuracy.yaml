@@ -1,0 +1,130 @@
+# 实验 18 可视化样式配置（每个分箱指标独立导出 3 张柱状图，PNG 写入 png/、PDF 写入 pdf/）
+data:
+  input: chart_data.csv                                          # 图包内相对路径（自动快照时保存为 chart_data.csv）
+  source: ''                                                     # 源 metrics/bin_results.csv 追踪记录，重绘时不依赖源文件
+  metrics:                                                       # 需要绘图的分箱指标
+    - normalized_energy
+    - entropy
+    - normalized_entropy
+  charts:                                                        # 每个指标生成的 3 张独立单图
+    - accuracy                                                   # 1. 区间平均 Zero-Shot 准确率柱状图
+    - sample_count                                               # 2. 区间样本数分布柱状图
+    - accuracy_with_counts                                       # 3. 区间平均准确率柱状图（柱内标注对应区间样本数）
+
+figure:
+  figsize:                                                       # 基础画布宽高（英寸，适用于 <=12 个区间的分箱图）
+    - 8.6
+    - 4.8
+  auto_width: true                                               # 分箱数较多时（如原始 Entropy 53/70 个区间）自动横向扩展防重叠
+  per_bin_width: 0.28                                            # 多分箱扩展时每区间参考宽度（英寸）
+  max_width: 22.0                                                # 自动扩展最大画布宽度上限（英寸）
+  dpi: 300                                                       # 导出分辨率
+  transparent: true                                             # 是否使用透明背景
+
+font:
+  family: sans-serif
+  sans_serif:
+    - Arial
+    - Helvetica
+    - DejaVu Sans
+  size: 11.5
+  title_size: 12.5
+  label_size: 11.5
+  tick_size: 10.0
+  legend_size: 10.0
+
+colors:                                                          # 低饱和度科研配色（遵循 plot-bar-charts / plot-training-curves 规范）
+  normalized_energy: '#4C79A2'
+  entropy: '#9BBEC0'
+  normalized_entropy: '#971B49'
+  dark: '#182024'
+  axis: '#283236'
+  grid: '#DCE3E5'
+  reference: '#283236'
+  empty_text: '#6E747C'
+
+bars:
+  bar_width: 0.72                                                # 常规分箱柱宽比例
+  dense_bar_width: 0.84                                          # 密集分箱（> dense_threshold）柱宽比例
+  face_alpha: 0.52                                               # 柱面填充透明度
+  edge_alpha: 0.95                                               # 柱边框透明度
+  edge_width: 2.0                                                # 常规柱边框线宽（pt）
+  dense_edge_width: 1.15                                         # 密集分箱柱边框线宽（pt）
+  dense_threshold: 25                                            # 触发密集分箱排版的区间数阈值
+
+value_labels:
+  enabled: true                                                  # 是否在柱顶标注数值
+  accuracy_format: '{:.1f}%'                                     # 准确率柱顶标签格式
+  count_format: '{:d}'                                           # 样本数柱顶标签格式
+  fontsize: 9.0
+  dense_fontsize: 7.5
+  show_zero_counts: false                                        # 样本数柱状图中是否对 0 样本区间标注 0
+
+count_labels:                                                    # accuracy_with_counts 图的柱内样本数标注控制
+  format: 'n={count}'                                            # 常规区间数下的样本数标注格式
+  compact_format: 'n={count}'                                    # 超过 compact_threshold 时的紧凑格式
+  compact_threshold: 45
+  fontsize: 8.8
+  dense_fontsize: 7.2
+  inside_min_height: 15.0                                        # 水平标注放入柱内的最小柱高（百分点），过矮柱自动移至柱上方防重叠
+  dense_inside_min_height: 26.0                                  # 旋转 90 度标注放入柱内的最小柱高（百分点）
+  show_empty_bins: true                                          # 少量分箱（<= empty_max_bins）时在空区间底部标注 n=0
+  empty_max_bins: 15
+  pill_alpha: 0.58                                               # 柱内文字半透明衬底透明度，提升可读性
+
+reference_line:
+  enabled: true                                                  # 准确率图中是否绘制全集 Zero-Shot 准确率水平参考虚线
+  linestyle: '--'
+  linewidth: 1.35
+  alpha: 0.78
+  label_prefix: Overall Zero-Shot
+
+axis:
+  accuracy_ylabel: Zero-Shot Top-1 Accuracy (%)
+  count_ylabel: Number of Samples
+  zero_baseline: true
+  accuracy_headroom: 20.0                                        # 100% 以上的顶部留白空间，避免 100.0% 柱顶标注与图例被上边框裁切
+  count_headroom_ratio: 0.20
+  target_y_ticks: 6
+  y_minor_subdivisions: 2
+  max_categorical_ticks: 20                                      # <=20 个区间时逐区间显示字符串标签；更多区间切换连续数值刻度防挤压
+  target_continuous_x_ticks: 10
+  x_tick_rotation: 0
+  medium_x_tick_rotation: 35
+
+grid:
+  enabled: true
+  major_alpha: 0.80
+  minor_alpha: 0.0
+  major_width: 0.75
+  minor_width: 0.45
+  linestyle: '--'
+
+spines:
+  top: true
+  right: true
+  bottom: true
+  left: true
+  linewidth: 2.5                                                 # 四周边框完整闭合，默认 2.5 pt
+
+legend:
+  enabled: true
+  loc: upper right
+  frameon: true
+  framealpha: 0.82
+
+text:
+  title: null                                                    # null 时使用各图默认语义标题
+
+output:
+  bundle_dir: .
+  formats:
+    - png
+    - pdf
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

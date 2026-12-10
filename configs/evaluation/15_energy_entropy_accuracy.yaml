@@ -1,0 +1,49 @@
+# 实验 18：Pure CLIP Zero-Shot 下 Normalized Energy / Entropy / Normalized Entropy 分箱准确率与样本数统计
+data_root: data/raw                                              # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json     # ImageNet 类别索引与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json        # 文本提示类别名称表
+model_root: models                                               # 本地 CLIP 预训练权重目录
+output_root: runs/15_energy_entropy_accuracy                     # 正式输出根目录；smoke test 指向 smoke_test/outputs/
+idea: energy_entropy_bins                                        # 实验意图子目录（生成 idea_<idea>/）；设为 null 则省略
+run_name: ALL                                                    # null 自动生成唯一时间戳 run_<id>；非空固定名称禁止覆盖同名目录
+
+datasets:                                                        # 按 dataset × model × bin_size × seed 切分独立任务
+  - imagenetv2
+  - imagenet-a
+  - imagenet-r
+  - imagenet-sketch
+
+models:
+  - RN50                                                         # ResNet-50 图像编码器
+  - ViT-B/16                                                     # ViT-Base，16×16 patch
+
+bin_sizes:                                                       # 区间宽度列表（默认 0.1；可改为如 [0.05, 0.1, 0.2] 扫描多种分块大小）
+  - 0.01
+  - 0.05
+  - 0.1
+  
+
+binned_metrics:                                                  # 参与分箱统计并各自生成 3 张独立单图的指标
+  - normalized_energy                                            # 任务全量样本内 Min-Max 归一化 Energy：(E - E_min) / (E_max - E_min) ∈ [0, 1]
+  - entropy                                                      # 原始自然对数熵 H = -sum(p * ln p) ∈ [0, ln K]（单位 nat）
+  - normalized_entropy                                           # 归一化熵 H / ln K ∈ [0, 1]
+
+devices:                                                         # 可用 GPU 列表；每张 GPU 同时只运行 1 个子进程任务，空闲自动领取下一项
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+
+seeds:                                                           # 随机种子列表（纯原图中心裁剪 Zero-Shot 下单 seed 即可复现）
+  - 42
+
+tau: 1.0                                                         # Energy 温度参数：E = -tau * logsumexp(logits / tau)，仅影响 Energy
+prompt_template: a photo of a {}.                                # 文本提示模板；{} 替换为候选类别名称
+resolution: 224                                                  # CLIP 视觉输入分辨率
+batch_size: 256                                                  # 推理批大小；显存受限时可调小
+num_workers: 4                                                   # 每个子进程任务各自的数据加载进程数
+limit: null                                                      # null 使用全量图像；正整数仅评测前 limit 张图
+
+plot:
+  enabled: true                                                  # 任务计算完成后自动输出完整独立重绘包与 PNG/PDF
+  config: configs/visualization/15_energy_entropy_accuracy.yaml

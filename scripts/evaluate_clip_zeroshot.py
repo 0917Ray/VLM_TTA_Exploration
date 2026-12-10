@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
+from output_summaries import partition_summaries
+from task_outputs import atomic_output, atomic_text
+
+
 import argparse
 import csv
 import json
@@ -292,15 +297,15 @@ def setup_logging(output_root: Path, log_file: str) -> logging.Logger:
     log_path = Path(log_file)
     if not log_path.is_absolute():
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        log_path = output_root / log_path.with_name(
+        log_path = artifact_path(output_root / log_path.with_name(
             f"{log_path.stem}_{timestamp}{log_path.suffix or '.log'}"
-        )
+        ))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("clip_zero_shot")
     logger.handlers.clear()
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    handler = logging.FileHandler(writable(log_path), mode="w", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     logger.addHandler(handler)
     warnings_logger = logging.getLogger("py.warnings")
@@ -327,6 +332,7 @@ def clear_previous_outputs(output_root: Path) -> None:
         "rank_distribution.json", "rank_distribution.csv", "rank_distribution.md",
         "prediction_probability.json", "prediction_probability.csv", "prediction_probability.md",
         "resolved_config.yaml", "task_assignments.json",
+        "COMPUTE_COMPLETED.json", "PLOTS_COMPLETED.json", "PLOTS_FAILED.json", "COMPLETED.json",
         "overview.md",
     )
     # Also clear the previous flat layout when replacing the same experiment.
@@ -337,19 +343,32 @@ def clear_previous_outputs(output_root: Path) -> None:
     result_roots.extend([*task_roots, *model_roots])
     for root in result_roots:
         for name in result_names:
-            (root / name).unlink(missing_ok=True)
-    plot_roots = [output_root / "rank_plots", output_root / "summary/plot_bundle"]
+            artifact_path(root / name).unlink(missing_ok=True)
+    plot_roots = [output_root / "rank_plots", output_root / "summary/plot_bundle",
+                  output_root / "summary/plots"]
     plot_roots.extend(root / "plots" for root in [*task_roots, *model_roots])
     figure_patterns = [f"{stem}{suffix}.{extension}"
                        for stem, _ in METRIC_FIGURES.values()
                        for suffix in ("", "_*") for extension in ("png", "pdf")]
     for root in plot_roots:
+        for extension in ("png", "pdf"):
+            format_root = root / extension
+            for pattern in [f"rank_distribution_*.{extension}", *figure_patterns]:
+                for path in format_root.glob(pattern):
+                    path.unlink()
+            if format_root.is_dir() and not any(format_root.iterdir()):
+                format_root.rmdir()
         for pattern in ["rank_distribution_*.png", "rank_distribution_*.pdf",
                         "rank_distribution_data.csv", "rank_distribution_config.json",
-                        "plot_clip_rank_distribution.py", *figure_patterns]:
+                        "plot_clip_rank_distribution.py", "publication_style.py", *figure_patterns]:
             for path in root.glob(pattern):
                 path.unlink()
     # Remove only empty generated directories; keep unrelated notes and other files.
+    for root in result_roots:
+        for category in ("metrics", "metadata", "reports", "logs"):
+            folder = root / category
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
     for root in [*plot_roots, *model_roots, *task_roots, *(output_root / name for name in DATASET_NAMES),
                  output_root / "summary"]:
         if root.is_dir() and not any(root.iterdir()):
@@ -456,9 +475,9 @@ def evaluate_dataset(model, text_features, dataset: Dataset, batch_size: int, nu
 
 def write_rank_results(results: list[RankResult], output_root: Path, *, complete: bool = False):
     rows = [row for result in results for row in rank_rows(result)]
-    with (output_root / "rank_distribution.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(output_root / "rank_distribution.json")) as stream:
         json.dump({"complete": complete, "rows": rows}, stream, indent=2, ensure_ascii=False)
-    with (output_root / "rank_distribution.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "rank_distribution.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
@@ -488,7 +507,7 @@ def write_rank_results(results: list[RankResult], output_root: Path, *, complete
         outside = result.samples - sum(result.counts)
         outside_ratio = f"{100 * outside / result.samples:.4f}%" if result.samples else "N/A"
         lines.extend(["", f"前 {len(result.counts)} 名之外：{outside}（{outside_ratio}）。", ""])
-    (output_root / "rank_distribution.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_text(artifact_path(output_root / "rank_distribution.md"), "\n".join(lines))
 
 
 def write_probability_results(results: list[RankResult], output_root: Path, *, complete: bool = False):
@@ -496,9 +515,9 @@ def write_probability_results(results: list[RankResult], output_root: Path, *, c
                         "outside_top_k_count"}
     rows = [{key: value for key, value in row.items() if key not in rank_only_fields}
             for result in results for row in rank_rows(result)]
-    with (output_root / "prediction_probability.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(output_root / "prediction_probability.json")) as stream:
         json.dump({"complete": complete, "rows": rows}, stream, indent=2, ensure_ascii=False)
-    with (output_root / "prediction_probability.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "prediction_probability.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
@@ -527,11 +546,11 @@ def write_probability_results(results: list[RankResult], output_root: Path, *, c
             cumulative = f"{100 * row['cumulative_mean_probability']:.6f}%" if result.samples else "N/A"
             lines.append(f"| {row['rank']} | {mean} | {cumulative} |")
         lines.append("")
-    (output_root / "prediction_probability.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_text(artifact_path(output_root / "prediction_probability.md"), "\n".join(lines))
 
 
 def write_grouped_results(results: list[Result], ranks: list[RankResult], output_root: Path,
-                          *, complete: bool = False):
+                          *, complete: bool = False, completed_tasks=None):
     """Persist dataset/task reports and a separate, unpooled experiment summary."""
     summary_root = output_root / "summary"
     summary_root.mkdir(parents=True, exist_ok=True)
@@ -545,8 +564,9 @@ def write_grouped_results(results: list[Result], ranks: list[RankResult], output
     for (dataset, population, model), group in groups.items():
         task_root = output_root / dataset / population / model_directory(model)
         task_root.mkdir(parents=True, exist_ok=True)
-        write_rank_results(group, task_root, complete=complete)
-        write_probability_results(group, task_root, complete=complete)
+        task_complete = complete or (model, dataset, population) in (completed_tasks or set())
+        write_rank_results(group, task_root, complete=task_complete)
+        write_probability_results(group, task_root, complete=task_complete)
         accuracies = [row for row in results if row.dataset == dataset and row.model == model]
         if population == "all" and accuracies:
             write_results(accuracies, task_root)
@@ -559,30 +579,30 @@ def write_grouped_results(results: list[Result], ranks: list[RankResult], output
         f"统计状态：{'全部任务完成' if complete else '部分任务完成，持续更新'}。", "",
         "结果依次按数据集、任务 all / correct / incorrect、模型分开。每行保留各任务自己的分母，"
         "不混合数据集或任务求平均；k 见各行。绘图状态请查看日志和对应 plots 目录。", "",
-        "完整统计：[正确标签排名](rank_distribution.md) · "
-        "[平均预测概率](prediction_probability.md)。", "",
+        "完整统计：[正确标签排名](../metrics/rank_distribution.md) · "
+        "[平均预测概率](../metrics/prediction_probability.md)。", "",
         "| 数据集 | 任务 | 模型 | Seed | 分组/总样本 | k | 标签前 k 比例 | 第 1 大平均概率 | 前 k 项平均概率累和 | 详情 |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for result in ranks:
         rows = rank_rows(result)
-        relative = f"../{result.dataset}/{result.population}/{model_directory(result.model)}"
-        links = (f"[排名]({relative}/rank_distribution.md) · "
-                 f"[概率]({relative}/prediction_probability.md) · [图表]({relative}/plots/)")
+        relative = f"../../{result.dataset}/{result.population}/{model_directory(result.model)}"
+        links = (f"[排名]({relative}/metrics/rank_distribution.md) · "
+                 f"[概率]({relative}/metrics/prediction_probability.md) · [图表]({relative}/plots/)")
         lines.append(
             f"| {result.dataset} | {result.population} | {result.model} | {result.seed} | "
             f"{result.samples}/{result.total_samples} | {len(result.counts)} | "
             f"{percent(rows[-1]['cumulative_ratio'])} | {percent(rows[0]['mean_probability'])} | "
             f"{percent(rows[-1]['cumulative_mean_probability'])} | {links} |"
         )
-    (summary_root / "overview.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (writable(artifact_path(summary_root / "overview.md"))).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_results(results: list[Result], output_root: Path):
     output_root.mkdir(parents=True, exist_ok=True)
-    with (output_root / "results.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(output_root / "results.json")) as stream:
         json.dump([asdict(result) for result in results], stream, indent=2, ensure_ascii=False)
-    with (output_root / "results.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "results.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(asdict(results[0])))
         writer.writeheader()
         writer.writerows(asdict(result) for result in results)
@@ -616,10 +636,10 @@ def average_results(results: list[Result], models: list[str], datasets: list[str
 
 def write_average_results(averages: list[dict], output_root: Path,
                           models: list[str], datasets: list[str]):
-    with (output_root / "average_results.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(output_root / "average_results.json")) as stream:
         json.dump(averages, stream, indent=2, ensure_ascii=False)
     csv_rows = [{**row, "seeds": " ".join(map(str, row["seeds"]))} for row in averages]
-    with (output_root / "average_results.csv").open("w", encoding="utf-8", newline="") as stream:
+    with atomic_output(artifact_path(output_root / "average_results.csv"), newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
         writer.writeheader()
         writer.writerows(csv_rows)
@@ -648,7 +668,7 @@ def write_average_results(averages: list[dict], output_root: Path,
             cells.append(f"{mean:.4f}% +/- {std:.4f}%")
         lines.append(f"| {model_name} | " + " | ".join(cells) + " |")
     lines.append("")
-    (output_root / "average_results.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_text(artifact_path(output_root / "average_results.md"), "\n".join(lines))
 
 
 def evaluate_job(clip_module, args, class_index, names, model_name: str, dataset_name: str,
@@ -740,6 +760,7 @@ def assign_jobs(models: list[str], datasets: list[str], devices: list[str]) -> d
 
 def main():
     args, config_path = parse_args()
+    args.output_root = new_execution(args.output_root)
     # Validate plotting settings before loading checkpoints or touching previous outputs.
     from plot_clip_rank_distribution import load_plot_config, plot_bundle
     plot_config = load_plot_config(args.plot_config)
@@ -747,7 +768,7 @@ def main():
     logger = setup_logging(args.output_root, args.log_file)
     logger.info("config: %s", config_path)
     logger.info("resolved arguments: %s", vars(args))
-    with (args.output_root / "resolved_config.yaml").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(args.output_root / "resolved_config.yaml")) as stream:
         yaml.safe_dump({key: str(value) if isinstance(value, Path) else value
                         for key, value in vars(args).items()}, stream, sort_keys=False)
     import clip
@@ -761,6 +782,7 @@ def main():
     dataset_order = {name: index for index, name in enumerate(args.datasets)}
     seed_order = {seed: index for index, seed in enumerate(args.seeds)}
     population_order = {name: index for index, name in enumerate(POPULATIONS)}
+    completed_tasks = set()
 
     def record_results(job_results: list[Result], job_ranks: list[RankResult]):
         with results_lock:
@@ -773,13 +795,26 @@ def main():
                 model_order[result.model], dataset_order[result.dataset],
                 population_order[result.population], seed_order[result.seed],
             ))
-            write_grouped_results(results, rank_results, args.output_root)
+            from task_outputs import complete_task_outputs
+            task_keys = {(r.model, r.dataset, r.population) for r in job_ranks}
+            completed_tasks.update(task_keys)
+            write_grouped_results(results, rank_results, args.output_root,
+                                  completed_tasks=completed_tasks)
+            # Matplotlib and shared summaries are serialized by results_lock.
+            # Only the just-completed task is redrawn, not every earlier task.
+            for model, dataset, population in task_keys:
+                task_root = args.output_root / dataset / population / model_directory(model)
+                def plot():
+                    plot_bundle(artifact_path(args.output_root / "summary/rank_distribution.csv"),
+                                args.plot_config, args.output_root,
+                                task_keys={(model, dataset, population)})
+                complete_task_outputs(task_root, plot if plot_config["enabled"] else None)
 
     assignments = assign_jobs(args.models, args.datasets, args.devices)
     devices = list(assignments)
     worker_count = len(devices)
     job_count = sum(map(len, assignments.values()))
-    with (args.output_root / "task_assignments.json").open("w", encoding="utf-8") as stream:
+    with atomic_output(artifact_path(args.output_root / "task_assignments.json")) as stream:
         json.dump(assignments, stream, indent=2)
     print(f"[INFO] scheduling {job_count} jobs across {len(devices)} devices: "
           f"{', '.join(devices)}", flush=True)
@@ -805,14 +840,8 @@ def main():
     write_grouped_results(results, rank_results, args.output_root, complete=True)
     write_average_results(averages, args.output_root / "summary", args.models, args.datasets)
     if plot_config["enabled"]:
-        try:
-            plot_bundle(args.output_root / "summary/rank_distribution.csv", args.plot_config,
-                        args.output_root)
-        except Exception:
-            logger.exception("plotting failed; evaluation results have been retained")
-            print("[FAIL] Plotting failed; evaluation results have been retained. "
-                  "Retry with scripts/1_plot_clip_rank_distribution.py.", flush=True)
-            raise
+        # Every task already rendered its own figures. Do not overwrite them
+        # during final aggregation, especially if that aggregation is interrupted.
         print(f"[SUCCESS] plots: {args.output_root}/<dataset>/<task>/<model>/plots/", flush=True)
     for row in averages:
         print(f"[AVERAGE] {row['model']} {row['dataset']}: "
@@ -821,7 +850,9 @@ def main():
         logger.info("average %s %s: %.4f%% +/- %.4f%%", row["model"], row["dataset"],
                     100 * row["average_top1_accuracy"], 100 * row["std_top1_accuracy"])
     logger.info("wrote grouped results and summary to %s", args.output_root)
-    print(f"[INFO] summary: {args.output_root / 'summary/overview.md'}")
+    partition_summaries(args.output_root)
+    writable(artifact_path(args.output_root / "COMPLETED.json")).write_text(json.dumps({"status": "complete"}) + "\n")
+    print(f"[INFO] summary: {artifact_path(args.output_root / 'summary/overview.md')}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,41 @@
+# 更新目标：增广并筛选的视图；所有评测 loss、概率和曲率：原图第 0 视图。
+data_root: data/raw
+class_index: configs/visualization/imagenet_class_index.json
+class_names: configs/evaluation/imagenet_classes_tpt.json
+model_root: models
+output_root: runs/11_tpt_em_path
+idea: EM_direction_EM_CE
+run_name: ImageNet-R                       # 自动时间戳，禁止覆盖同名 run
+
+datasets:
+  # - imagenet-a
+  # - imagenetv2
+  - imagenet-r
+  # - imagenet-sketch
+models:
+  - ViT-B/16
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+seeds: [123]                         # 同组合 seeds 顺序运行；不同组合按 GPU 空闲动态调度
+losses: [EM, CE]                     # 两者必须同时记录；只有 EM 构造更新，CE 不做优化器更新
+learning_rates: [0.003]               # 一步 EM AdamW 学习率
+step_sizes: [0.003]                   # 小 probe 的单位 EM 方向 L2 距离；每个 h 都测 ±h
+precision: float32                   # 与上一轮正式运行一致；曲率精度对照使用 float64
+class_batch_size: 64                 # 文本按类别分块，梯度检查点限制显存
+num_workers: 4
+views: 64
+selection_fractions: false           # 与 selection_counts 恰好启用一个
+fraction_options: [0.1]
+selection_counts: true
+count_options: [1]                   # 默认衔接实验13的 count=1；也可扫描 [1,6,16]
+weight_decay: 0.01
+prompt_init: a photo of a
+resolution: 224
+print_frequency: 100                 # 非交互终端间隔；至少约30秒在完成一张图后刷新
+limit: null
+plot:
+  enabled: true                      # 子任务完成即出图；全体结束再出逐 seed / 跨 seed 图
+  config: configs/visualization/11_tpt_em_path.yaml

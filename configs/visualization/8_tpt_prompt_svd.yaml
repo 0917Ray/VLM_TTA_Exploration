@@ -1,0 +1,76 @@
+data_dir: null                 # 谱数据目录；null 通过 CLI 指定
+output_dir: null               # 绘图输出目录；null 保存至数据目录下的 plots/
+top_k: 50                      # 最多显示的奇异值数量；完整谱仍保存在数据中
+sample_count: 5                # 抽取绘图的样本数；null 全部、0 仅绘制均值
+sample_seed: 42                # 绘图抽样种子，与 TPT 实验种子独立
+
+figure:
+  figsize:                       # 画布宽、高，单位英寸
+    - 7.2
+    - 4.8
+  dpi: 300                       # 导出分辨率
+  pdf: true                      # 是否同时导出 PDF
+  yscale: linear                 # 纵轴尺度：linear 线性、log 对数
+  transparent: true              # 是否使用透明背景
+
+colors:                        # 配色，按类别或指标顺序使用
+  before: "#004E51"              # TPT 更新前的颜色
+  after: "#971B49"               # TPT 更新后的颜色
+
+line:
+  linewidth: 2.0                 # 线宽，单位 pt
+  alpha: 0.92                    # 透明度，0 全透明、1 不透明
+  marker_size: 5.5               # 数据点大小，单位 pt
+  marker_face_alpha: 0.30         # 数据点填充透明度
+  marker_edge_alpha: 0.95        # 数据点边框透明度
+  marker_edge_width: 1.35        # 数据点边框线宽，单位 pt
+  before_marker: o               # 更新前曲线的数据点形状
+  after_marker: o                # 更新后曲线的数据点形状
+  max_markers: 12                # 每条曲线最多显示的标记数；所有数据点仍参与连线
+
+spines:
+  linewidth: 2.5                 # 线宽，单位 pt
+  color: "#283236"
+  top: true                      # 是否显示上边框
+  right: true                    # 是否显示右边框
+
+axis:
+  target_x_ticks: 9              # 期望的横轴主刻度数量
+  target_y_ticks: 6              # 期望的纵轴主刻度数量
+  minor_ticks: true              # 是否显示次刻度
+  tick_width: 1.3                # 刻度线宽，单位 pt
+  tick_length: 5.0               # 主刻度线长度，单位 pt
+  grid: true                     # 是否显示网格
+  grid_color: "#DCE3E5"
+  grid_alpha: 0.75               # 网格透明度
+  grid_linewidth: 0.75           # 网格线宽，单位 pt
+  grid_linestyle: --             # 纵轴主刻度网格的线型；-- 为虚线
+  xlim: null                     # 横轴下限、上限；null 自动设置
+  ylim: null                     # 纵轴下限、上限；null 自动设置，线性轴默认从 0 开始
+  x_margin: 0.08                 # 横轴两端留白比例
+  y_margin: 0.1                  # 纵轴两端留白比例
+
+text:
+  font_family: DejaVu Sans       # 字体名称
+  font_size: 11.0                # 基础字号，单位 pt
+  title_size: 11.0               # 标题字号，单位 pt
+  label_size: 12.0               # 坐标名称字号，单位 pt
+  wrap_width: 78                 # 长样本路径每行最多显示的字符数
+  xlabel: Singular value rank (descending)
+  ylabel: Singular value
+  mean_ylabel: Mean singular value
+  before_label: Before TPT
+  after_label: After TPT
+
+legend:
+  enabled: true                  # 是否显示图例
+  loc: best                      # 图例位置
+  frameon: false                 # 是否显示图例边框
+  fontsize: 10.5                 # 字号，单位 pt
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

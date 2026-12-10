@@ -1,0 +1,100 @@
+data_root: data/raw                                           # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json     # 构造文本提示所用的类别名称
+model_root: models                                            # 本地 CLIP 权重目录
+output_root: runs/3_tpt_ablations                             # 正式实验输出根目录；smoke test 用 CLI 指向 smoke_test/outputs/
+idea: count_ablation                                          # 自定义消融实验名；输出至 runs/3_tpt_ablations/idea_<idea>/run_<id>/
+
+datasets:                      # 可多选扫描：取消注释即可跨数据集评测
+  - imagenet-a                 # 自然对抗图像
+  # - imagenetv2               # ImageNet-V2 测试集
+  # - imagenet-r               # 艺术与风格化图像
+  # - imagenet-sketch          # 黑白素描图像
+
+models:                        # 可多选扫描：取消注释即可跨骨干网络对比
+  - ViT-B/16                   # ViT-Base，16×16 patch
+  # - RN50                     # ResNet-50 图像编码器
+
+devices:                       # 参与调度的 GPU 列表；每张卡串行运行分配到的子任务
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  - cuda:3
+
+seeds:                         # 随机种子列表；多 seed 自动汇总均值与总体标准差（ddof=0）
+  # - 11
+  - 42
+  # - 123
+
+num_workers: 4                 # 数据加载子进程数；0 表示主进程加载
+views: 64                      # 每张图像的总视图数（含 1 张原始标准视图 + views-1 张随机增强视图）
+augment: true                  # 是否生成随机增强视图；设为 false 时仅保留单张原图（count_options 须为 [1]）
+only_origin: true              # augment: true 时，是否额外评测“仅用原始视图更新”的 Only origin 对照组
+
+# --- 消融参数 1：低熵视图筛选比例 / 数量（selection_fractions 与 selection_counts 必须二选一为 true） ---
+selection_fractions: false     # 按比例选择最低熵视图；开启时需将 selection_counts 设为 false
+fraction_options:              # 候选比例列表；仅 selection_fractions: true 时生效，须满足 int(views * f) >= 1
+  - 0.10
+  # - 0.02
+  # - 0.04
+  # - 0.06
+  # - 0.08
+  # - 0.15
+  # - 0.20
+
+selection_counts: true         # 按固定数量选择最低熵视图；与 selection_fractions 二选一
+count_options:                 # 候选视图数量列表；仅 selection_counts: true 时生效，取值范围 [1, views]
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+
+# --- 消融参数 2：初始提示词模板（prompt_init） ---
+prompt_init:                   # 可填单条字符串或列表；每条提示词对应独立任务（按空格分词数决定 n_ctx）
+  - a photo of a
+  # - a picture of a
+  # - a photo of the cool
+
+# --- 消融参数 3：学习率（learning_rates，与单值 learning_rate 二选一） ---
+learning_rates:                # 候选学习率列表；与下方多个 tta_step_options 同时开启即构成 LR × steps 二维网格
+  # - 0.0005
+  # - 0.001
+  # - 0.002
+  # - 0.003
+  - 0.005
+  # - 0.01
+  # - 0.02
+  # - 0.05
+  # - 0.1
+  # - 0.2
+
+# --- 消融参数 4：每张图像的 TTA 更新步数（tta_step_options，与单值 tta_steps 二选一） ---
+tta_step_options:              # 候选更新步数列表；可单独做步数消融，或与多个 learning_rates 联合扫描
+  - 1
+  # - 2
+  # - 3
+  # - 4
+  # - 5
+  # - 6
+  # - 7
+  # - 8
+  # - 9
+  # - 10
+
+weight_decay: 0.01             # AdamW 优化器权重衰减系数（>= 0）
+top_k: 5                       # 记录 Top-1 至 Top-k 分类正确率
+resolution: 224                # 模型输入图像的边长，单位像素
+print_frequency: 100           # 每处理多少张图像记录一次进度
+limit: null                    # 每个数据集的样本上限；null 使用全部样本
+log_file: run.log              # 运行日志文件名
+
+plot:                          # 自动绘图设置
+  enabled: true                                               # 是否在评测后自动绘图
+  kind: auto                                                  # auto 按本次实际扫描维度自动选择一维图或二维 LR × steps 图；也可显式填 ablation / lr_steps
+  config: configs/visualization/3_tpt_ablations_plots.yaml    # 一维绘图配置；auto 识别为二维 LR × steps 时自动选用 3_tpt_lr_steps_plots.yaml

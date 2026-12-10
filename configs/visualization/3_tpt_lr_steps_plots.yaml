@@ -1,0 +1,71 @@
+enabled: true                  # 是否启用该项绘图
+
+data:
+  evaluation_config: ../evaluation/3_tpt_ablations.yaml  # 用于推导结果路径的评测配置，相对本文件目录
+  model: null                                            # 筛选模型；null 自动适配（多模型时按 <dataset>/<model>/ 分目录出图）
+  dataset: null                                          # 筛选数据集；null 自动适配（多数据集时按 <dataset>/<model>/ 分目录出图）
+  prompt_init: null                                      # 筛选初始提示词；null 不筛选
+  selection_count: null                                  # 筛选所选视图数量；null 不筛选
+  selection_fraction: null                               # 筛选视图比例；null 不筛选
+  weight_decay: null                                     # 筛选权重衰减系数；null 不筛选
+
+series:
+  - name: top1
+    column: top1_accuracy_percent
+    std_column: top1_std_percent
+    zero_shot_column: zero_shot_top1_accuracy_percent
+    zero_shot_std_column: zero_shot_top1_std_percent
+    label: Top-1
+    color: "#004E51"
+    bar_color: "#9BBEC0"
+    marker: o
+  - name: top5
+    column: top5_accuracy_percent
+    std_column: top5_std_percent
+    zero_shot_column: zero_shot_top5_accuracy_percent
+    zero_shot_std_column: zero_shot_top5_std_percent
+    label: Top-5
+    color: "#971B49"
+    marker: o
+
+figure:
+  figsize:
+    - 9
+    - 5
+  bar_figsize:
+    - 11
+    - 5
+  heatmap_figsize:
+    - 8
+    - 5.5
+  dpi: 300
+  transparent: true
+  value_labels: true
+  value_format: "{:.1f}"
+  value_fontsize: 8.5
+  errorbars: true
+  highlight_best: true
+  heatmap_best_marker_size: 90
+
+plots:
+  per_learning_rate: true
+  best_steps: true
+  best_accuracy: true
+  heatmaps: true
+
+axis:
+  accuracy_ylim:
+    - 0
+    - 100
+  grid: true
+
+output:
+  pdf: true
+  directory: null
+
+# 统一 Luojia × CityU 样式；其余可调参数见 guide/plotting_style.md。
+publication:
+  transparent: true
+  spine_width: 2.5
+  bar_knockout: true
+  marker_knockout: true

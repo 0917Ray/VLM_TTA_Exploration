@@ -1,0 +1,30 @@
+# 实验 18 小规模验证配置：2 数据集 × 1 模型 × 2 种区间宽度 = 4 个任务，2 GPU 动态队列（单卡可用 --devices cuda:0 覆盖）
+datasets:
+  - imagenet-a
+  - imagenet-r
+models:
+  - ViT-B/16
+bin_sizes:
+  - 0.1
+  - 0.2
+binned_metrics:
+  - normalized_energy
+  - entropy
+  - normalized_entropy
+devices:
+  - cuda:0
+  - cuda:1
+seeds:
+  - 42
+tau: 1.0
+prompt_template: a photo of a {}.
+resolution: 224
+batch_size: 4
+num_workers: 0
+limit: 12
+output_root: smoke_test/outputs/15_energy_entropy_accuracy
+idea: smoke
+run_name: null
+plot:
+  enabled: true
+  config: configs/visualization/15_energy_entropy_accuracy.yaml

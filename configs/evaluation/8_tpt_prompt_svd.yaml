@@ -1,0 +1,47 @@
+data_root: data/raw                                           # 本地图像数据根目录
+class_index: configs/visualization/imagenet_class_index.json  # ImageNet 类别编号与 WNID 对照表
+class_names: configs/evaluation/imagenet_classes_tpt.json     # 构造文本提示所用的类别名称
+model_root: models                                            # 本地 CLIP 权重目录
+output_root: runs/8_tpt_prompt_svd                           # 正式实验输出根目录；smoke test 用 CLI 指向 smoke_test/outputs/
+idea: longer_3_steps_prompt_spectrum                          # 实验分组名；null 不添加 idea 子目录
+run_name: 4_datasets_2_arc_3_seeds                            # 本次运行名称；null 自动生成时间戳
+
+datasets:
+  - imagenetv2           # ImageNet-V2 测试集
+  - imagenet-a           # 自然对抗图像
+  - imagenet-r           # 艺术与风格化图像
+  - imagenet-sketch      # 素描图像
+models:
+  - RN50                 # ResNet-50 图像编码器
+  - ViT-B/16             # ViT-Base，16×16 patch
+devices:
+  - cuda:0
+  - cuda:1
+  - cuda:2
+  # - cuda:3
+  # - cpu                # CPU，运行较慢
+seeds:
+  - 11
+  - 42
+  - 123
+
+# 每张图像开始前重置 prompt 和 AdamW 状态。
+num_workers: 2                   # 数据加载子进程数；0 表示主进程加载
+limit: null                      # 每个数据集的样本上限；null 使用全部样本
+views: 64                        # 每张图像的总视图数，包含原始视图
+selection_fraction: 0.1          # 最低熵视图比例；需满足 int(views × 比例) ≥ 1
+tta_steps: 3                     # 每张图像的 TPT 更新步数
+learning_rate: 0.005             # AdamW 学习率
+weight_decay: 0.01               # 优化器权重衰减系数
+# prompt_init: "a photo of a"    # 可选的四词初始化；与下方设置二选一
+prompt_init: this is a photo of  # 可训练 context 的初始文本，决定 context token 数
+resolution: 224                  # 模型输入图像的边长，单位像素
+print_frequency: 100             # 每处理多少张图像记录一次进度
+top_k: 5                         # 记录 Top-1 至 Top-k 分类正确率
+
+matrix_scope: context          # 统计矩阵：context 为可训练部分，full_prompt 为完整输入嵌入
+full_prompt_class_index: null  # 仅 full_prompt 生效；null 用首个候选类，否则填当前数据集包含的全局类别编号 0–999
+
+plot:                          # 自动绘图设置
+  enabled: true                                         # 是否在评测后自动绘图
+  config: configs/visualization/8_tpt_prompt_svd.yaml  # 绘图配置路径，相对仓库根目录

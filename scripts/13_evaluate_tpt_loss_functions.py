@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""Compare seven differentiable entropy, Energy, and Delta Energy objectives for episodic TPT."""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from datetime import datetime
+from functools import partial
+import hashlib
+import importlib
+import json
+import math
+from pathlib import Path
+import shutil
+import statistics
+import sys
+
+import torch
+import yaml
+
+from artifact_paths import artifact_path, writable
+from output_summaries import partition_summaries
+
+base = importlib.import_module('12_evaluate_delta_energy_and_entropy')
+accuracy_plots = importlib.import_module('13_plot_loss_accuracy')
+shared = base.shared
+ROOT = base.ROOT
+SELECTION_CRITERIA = {
+    'low_entropy': 'lowest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
+    'high_entropy': 'highest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
+    'low_energy': 'lowest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
+    'high_energy': 'highest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
+}
+DEFAULT_SELECTION_CRITERION = 'low_entropy'
+LOSS_FUNCTIONS = {
+    'entropy': 'H',
+    'entropy_minus_delta_energy': 'H - lambda * mean_v(Delta E_v)',
+    'entropy_plus_exp_neg_delta_energy': 'H + lambda * mean_v(exp(-Delta E_v))',
+    'neg_delta_energy': '-mean_v(Delta E_v)',
+    'energy': 'mean_v(E_v)',
+    'entropy_plus_energy': 'H + lambda * mean_v(E_v)',
+    'entropy_plus_exp_energy': 'H + lambda * mean_v(exp(E_v))',
+}
+WEIGHTED_LOSSES = (
+    'entropy_minus_delta_energy',
+    'entropy_plus_exp_neg_delta_energy',
+    'entropy_plus_energy',
+    'entropy_plus_exp_energy',
+)
+IDENTITY_FIELDS = ('selection_key', 'selection_count', 'selection_criterion', 'loss_function', 'lambda_weight')
+DEFAULTS = {**base.DEFAULTS, 'output_root': 'runs/13_tpt_loss_functions',
+            'selection_fractions': True, 'fraction_options': None,
+            'selection_counts': False, 'count_options': None, 'selection_count': None,
+            'selection_criteria': list(SELECTION_CRITERIA),
+            'loss_functions': list(LOSS_FUNCTIONS), 'lambdas': [1.0],
+            'plot': {'enabled': True, 'config': 'configs/visualization/13_tpt_loss_functions.yaml'}}
+LOSS_PROTOCOL = {
+    'entropy': 'existing TPT average_entropy: entropy of mean probabilities over selected views',
+    'energy': 'free energy E_v = -tau * logsumexp(s^(v) / tau) per selected view, then arithmetic mean over views; only E-decreasing objectives retained',
+    'delta_energy': 'E1 - E0 per selected view, then arithmetic mean over views; only Delta E-increasing objectives retained',
+    'exponential': 'exponentiate each selected-view -Delta E_v or E_v before averaging; no clipping',
+    'selection': 'per-view entropy or energy ranked in FP64 with stable view-index tie-breaking; supports fraction_options or count_options',
+    'gradients': 'differentiate E_v, E0, and E1 in FP64; only top-n ranks independently zeroed for E1; each Ec sums all K classes',
+    'lambda': 'nonnegative; only four combined objectives sweep lambdas; three pure objectives use null',
+    'evaluation': 'original center-crop before and after one episodic AdamW step',
+}
+
+
+def resolve_selection_settings(args):
+    if getattr(args, 'selection_settings', None):
+        return args.selection_settings
+    if getattr(args, 'selection_counts', False):
+        counts = getattr(args, 'count_options', None) or [getattr(args, 'selection_count', None) or 1]
+        return [{'selection_mode': 'count', 'selection_value': int(c), 'selection_count': int(c),
+                 'selection_fraction': int(c) / args.views, 'selection_key': f'count_{int(c)}'} for c in counts]
+    fractions = getattr(args, 'fraction_options', None) or [getattr(args, 'selection_fraction', 0.1)]
+    return [{'selection_mode': 'fraction', 'selection_value': float(f),
+             'selection_count': max(1, int(args.views * float(f))), 'selection_fraction': float(f),
+             'selection_key': f'fraction_{shared.rate_slug(float(f))}'} for f in fractions]
+
+
+def parse_args(argv=None):
+    list_types = {'datasets': str, 'models': str, 'devices': str, 'seeds': int,
+                  'learning_rates': float, 'n': int, 'metrics': str,
+                  'selection_criteria': str, 'loss_functions': str, 'lambdas': float}
+    selection_keys = {'selection_fraction', 'selection_fractions', 'fraction_options',
+                      'selection_count', 'selection_counts', 'count_options'}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=ROOT / 'configs/evaluation/13_tpt_loss_functions.yaml')
+    for key in DEFAULTS:
+        if key in selection_keys:
+            continue
+        if key == 'plot':
+            parser.add_argument('--plot', action=argparse.BooleanOptionalAction, default=None)
+        elif key in list_types:
+            parser.add_argument('--' + key.replace('_', '-'), nargs='+', type=list_types[key])
+        else:
+            kind = int if key in ('views', 'resolution', 'num_workers', 'print_frequency', 'limit') else (
+                float if key in ('tau', 'weight_decay') else str)
+            parser.add_argument('--' + key.replace('_', '-'), type=kind)
+    sel_group = parser.add_mutually_exclusive_group()
+    sel_group.add_argument('--selection-fraction', type=float)
+    sel_group.add_argument('--selection-fractions', nargs='+', type=float)
+    sel_group.add_argument('--selection-count', type=int)
+    sel_group.add_argument('--selection-counts', nargs='+', type=int)
+    cli = vars(parser.parse_args(argv))
+    cli_fraction = cli.pop('selection_fraction')
+    cli_fractions = cli.pop('selection_fractions')
+    cli_count = cli.pop('selection_count')
+    cli_counts = cli.pop('selection_counts')
+    source = shared.resolve_project_path(cli.pop('config'))
+    config = yaml.safe_load(source.read_text(encoding='utf-8'))
+    if not isinstance(config, dict) or set(config) - set(DEFAULTS):
+        parser.error('Config must be a mapping containing only supported keys')
+    if 'selection_fractions' not in config and 'selection_counts' not in config:
+        if 'selection_fraction' in config and 'selection_count' in config:
+            parser.error('Config cannot set both selection_fraction and selection_count without selection_fractions/selection_counts')
+        if 'selection_count' in config:
+            config = {**config, 'selection_fractions': False, 'selection_counts': True,
+                      'count_options': [config['selection_count']]}
+        elif 'selection_fraction' in config:
+            config = {**config, 'selection_fractions': True, 'selection_counts': False,
+                      'fraction_options': [config['selection_fraction']]}
+    plot_override = cli.pop('plot')
+    values = {**DEFAULTS, **config, **{k: v for k, v in cli.items() if v is not None}}
+    if cli_fraction is not None or cli_fractions is not None:
+        values.update(selection_fractions=True, selection_counts=False,
+                      fraction_options=cli_fractions if cli_fractions is not None else [cli_fraction])
+    elif cli_count is not None or cli_counts is not None:
+        values.update(selection_fractions=False, selection_counts=True,
+                      count_options=cli_counts if cli_counts is not None else [cli_count])
+    if type(values['n']) is int:
+        values['n'] = [values['n']]
+    for key in list_types:
+        items = values[key]
+        if not isinstance(items, list) or not items or any(isinstance(x, (dict, list)) for x in items) or len(set(items)) != len(items):
+            parser.error(f'{key} must be a nonempty list without duplicates')
+    if any(x not in ('energy', 'entropy') for x in values['metrics']):
+        parser.error('metrics must select energy and/or entropy')
+    if any(not isinstance(x, str) or x not in SELECTION_CRITERIA for x in values['selection_criteria']):
+        parser.error(f'selection_criteria must select from {list(SELECTION_CRITERIA)}')
+    if any(not isinstance(x, str) or x not in LOSS_FUNCTIONS for x in values['loss_functions']):
+        parser.error(f'loss_functions must select from {list(LOSS_FUNCTIONS)}')
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in values['lambdas']):
+        parser.error('lambdas must contain finite nonnegative numbers')
+    for key, allowed in (('datasets', shared.DATASET_NAMES), ('models', shared.MODEL_FILES)):
+        if any(x not in allowed for x in values[key]):
+            parser.error(f'Unsupported {key}; choose from {list(allowed)}')
+    if any(type(x) is not int or not 0 <= x < 2**32 for x in values['seeds']):
+        parser.error('seeds must be integers in [0, 2**32)')
+    for key in ('views', 'resolution', 'num_workers', 'print_frequency', 'limit'):
+        x = values[key]
+        if key == 'limit' and x is None:
+            continue
+        if type(x) is not int or x < (0 if key == 'num_workers' else 1):
+            parser.error(f'Invalid {key}')
+    max_n = 200 if any(d in ('imagenet-a', 'imagenet-r') for d in values['datasets']) else 1000
+    if any(type(n) is not int or not 1 <= n <= max_n for n in values['n']):
+        parser.error(f'n must contain positive integers no greater than {max_n}')
+    for key in ('tau', 'weight_decay'):
+        x = values[key]
+        if type(x) not in (int, float) or not math.isfinite(x) or x < 0 or (key == 'tau' and x == 0):
+            parser.error(f'Invalid {key}')
+    fraction_mode, count_mode = values['selection_fractions'], values['selection_counts']
+    if type(fraction_mode) is not bool or type(count_mode) is not bool or fraction_mode == count_mode:
+        parser.error('Set exactly one of selection_fractions or selection_counts to true (booleans)')
+    if fraction_mode:
+        options = values['fraction_options'] if values['fraction_options'] is not None else [values['selection_fraction']]
+        if (not isinstance(options, list) or not options or
+                any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= 1 for v in options)):
+            parser.error('fraction_options must contain finite numbers in (0, 1]')
+        options = [float(v) for v in options]
+        if len(set(options)) != len(options):
+            parser.error('fraction_options must not contain duplicates')
+        if any(int(values['views'] * v) < 1 for v in options):
+            parser.error('Each fraction in fraction_options must select at least 1 view: int(views * fraction) >= 1')
+        values['fraction_options'] = options
+        selection_settings = [
+            {'selection_mode': 'fraction', 'selection_value': v, 'selection_count': int(values['views'] * v),
+             'selection_fraction': v, 'selection_key': f'fraction_{shared.rate_slug(v)}'}
+            for v in options
+        ]
+    else:
+        options = values['count_options']
+        if options is None and values['selection_count'] is not None:
+            options = [values['selection_count']]
+        if (not isinstance(options, list) or not options or
+                any(type(v) is not int or not 1 <= v <= values['views'] for v in options)):
+            parser.error(f"count_options must contain integers in [1, {values['views']}]")
+        if len(set(options)) != len(options):
+            parser.error('count_options must not contain duplicates')
+        values['count_options'] = options
+        selection_settings = [
+            {'selection_mode': 'count', 'selection_value': v, 'selection_count': v,
+             'selection_fraction': v / values['views'], 'selection_key': f'count_{v}'}
+            for v in options
+        ]
+    values['selection_settings'] = selection_settings
+    values['selection_count'] = selection_settings[0]['selection_count']
+    values['selection_fraction'] = selection_settings[0]['selection_fraction']
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in values['learning_rates']):
+        parser.error('learning_rates must be finite and non-negative')
+    if not isinstance(values['prompt_init'], str) or not values['prompt_init'].strip():
+        parser.error('prompt_init must be a nonempty string')
+    for key in ('data_root', 'class_index', 'class_names', 'model_root', 'output_root'):
+        values[key] = shared.resolve_project_path(values[key])
+    required = [values['class_index'], values['class_names']]
+    required += [values['model_root'] / shared.MODEL_FILES[m] for m in values['models']]
+    required += [values['data_root'] / d for d in values['datasets']]
+    if any(not p.exists() for p in required):
+        parser.error(f'Missing input: {[str(p) for p in required if not p.exists()]}')
+    devices = []
+    for device in values['devices']:
+        if not isinstance(device, str):
+            parser.error('devices must contain strings')
+        shared.validate_device(device)
+        parsed = torch.device(device)
+        if parsed.type not in ('cpu', 'cuda'):
+            parser.error('Only CPU and CUDA are supported')
+        devices.append('cuda:0' if device == 'cuda' else str(parsed))
+    if len(set(devices)) != len(devices):
+        parser.error('Duplicate device aliases')
+    values['devices'] = devices
+    plot = values['plot']
+    if not isinstance(plot, dict) or set(plot) - {'enabled', 'config'}:
+        parser.error('plot accepts enabled and config')
+    plot = {**DEFAULTS['plot'], **plot}
+    if plot_override is not None:
+        plot['enabled'] = plot_override
+    if type(plot['enabled']) is not bool:
+        parser.error('plot.enabled must be boolean')
+    plot['config'] = shared.resolve_project_path(plot['config'])
+    if plot['enabled']:
+        base.plots.load_config(plot['config'])
+    values['plot'] = plot
+    for key in ('idea', 'run_name'):
+        values[key] = shared.safe_component(values[key], key)
+    parent = values['output_root']
+    if values['idea']:
+        parent /= 'idea_' + values['idea']
+    values['output_root'] = parent / ('run_' + (values['run_name'] or datetime.now().strftime('%Y%m%d_%H%M%S_%f')))
+    return argparse.Namespace(**values), source
+
+
+def select_views(logits: torch.Tensor, selection_count: int,
+                 criterion: str = DEFAULT_SELECTION_CRITERION, tau: float = 1.) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select views by FP64 per-view entropy or energy while preserving logit autograd."""
+    if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
+        raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
+    if type(selection_count) is not int or not 1 <= selection_count <= logits.shape[0]:
+        raise ValueError(f'selection_count must be an integer between 1 and {logits.shape[0]}')
+    if criterion not in SELECTION_CRITERIA:
+        raise ValueError(f'Unknown selection criterion: {criterion}')
+    if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError('tau must be finite and positive')
+    z = logits.detach().double()
+    if criterion in ('low_entropy', 'high_entropy'):
+        p = z.softmax(dim=-1)
+        scores = -torch.special.xlogy(p, p).sum(dim=-1)
+    else:
+        scores = -tau * (z / tau).logsumexp(dim=-1)
+    if not torch.isfinite(scores).all():
+        raise RuntimeError('Non-finite view selection scores; check logits and tau')
+    indices = torch.argsort(scores, dim=0, descending=criterion.startswith('high_'), stable=True)[:selection_count]
+    return logits[indices], indices
+
+
+def energy_per_view(logits: torch.Tensor, tau: float = 1.) -> torch.Tensor:
+    """FP64 free energy E_v = -tau * logsumexp(s^(v) / tau) per view, preserving autograd."""
+    if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
+        raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
+    if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError('tau must be finite and positive')
+    return -tau * (logits.double() / tau).logsumexp(dim=-1)
+
+
+def delta_energy_per_view(logits: torch.Tensor, tau: float = 1., n: int = 1) -> torch.Tensor:
+    """FP64 E1-E0: n top-ranked Ec terms per view, each summing all K classes.
+
+    Preserve autograd through E0 and E1, including unselected classes in each sum.
+    """
+    if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
+        raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
+    if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError('tau must be finite and positive')
+    if type(n) is not int or not 1 <= n <= logits.shape[1]:
+        raise ValueError('n must be between 1 and the number of classes')
+    scaled = logits.double() / tau
+    top_n_indices = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :n]
+    e0 = -scaled.logsumexp(dim=-1)
+    # Only the n selected ranks generate Ec; no Ec is generated for lower ranks.
+    ec = [-scaled.scatter(1, rank[:, None], 0.).logsumexp(dim=-1)
+          for rank in top_n_indices.unbind(dim=1)]
+    return torch.stack(ec, dim=-1).mean(dim=-1) - e0
+
+
+def training_objective(logits, loss_function, lambda_weight=None, tau=1., n=1):
+    if loss_function not in LOSS_FUNCTIONS:
+        raise ValueError(f'Unknown loss function: {loss_function}')
+    if loss_function in WEIGHTED_LOSSES and (type(lambda_weight) not in (int, float) or
+            not math.isfinite(lambda_weight) or lambda_weight < 0):
+        raise ValueError('Combined objectives require a finite nonnegative lambda_weight')
+    entropy = shared.average_entropy(logits)
+    energy = energy_per_view(logits, tau)
+    mean_energy = energy.mean()
+    delta = delta_energy_per_view(logits, tau, n)
+    mean_delta = delta.mean()
+    if loss_function == 'entropy':
+        term = mean_energy.new_zeros(())
+        contribution = term.new_zeros(())
+        loss = entropy  # Identical baseline computation and dtype to experiment 15.
+    elif loss_function == 'entropy_minus_delta_energy':
+        term = mean_delta
+        contribution = -lambda_weight * term
+        loss = entropy + contribution
+    elif loss_function == 'entropy_plus_exp_neg_delta_energy':
+        term = (-delta).exp().mean()
+        contribution = lambda_weight * term
+        loss = entropy + contribution
+    elif loss_function == 'neg_delta_energy':
+        term = mean_delta
+        contribution = -term
+        loss = contribution
+    elif loss_function == 'energy':
+        term = mean_energy
+        contribution = term
+        loss = contribution
+    elif loss_function == 'entropy_plus_energy':
+        term = mean_energy
+        contribution = lambda_weight * term
+        loss = entropy + contribution
+    elif loss_function == 'entropy_plus_exp_energy':
+        term = energy.exp().mean()
+        contribution = lambda_weight * term
+        loss = entropy + contribution
+    else:
+        raise AssertionError(f'Unhandled loss function: {loss_function}')
+    if not torch.isfinite(torch.stack([entropy.double(), mean_energy, mean_delta, term, contribution, loss.double()])).all():
+        raise RuntimeError('Non-finite training objective/components; check logits, tau and lambda (exp is not clipped)')
+    return loss, {'optimizer_entropy': entropy, 'optimizer_energy': mean_energy,
+                  'optimizer_delta_energy': mean_delta, 'optimizer_energy_term': term,
+                  'optimizer_weighted_energy_term': contribution, 'optimizer_loss': loss}
+
+
+def adapt(model, views, spec, args, device, scaler):
+    criterion = spec.get('selection_criterion', DEFAULT_SELECTION_CRITERION)
+    theta0 = model.prompt_learner.ctx.detach().clone()
+    optimizer = torch.optim.AdamW(
+        [model.prompt_learner.ctx], lr=spec['learning_rate'], weight_decay=args.weight_decay
+    )
+    retries = 0
+    while True:
+        with torch.no_grad():
+            model.prompt_learner.ctx.copy_(theta0)
+        with shared.autocast_context(device):
+            initial_logits = model(views)
+            selected_logits, selected = select_views(initial_logits, args.selection_count, criterion, args.tau)
+            loss, terms = training_objective(selected_logits, spec['loss_function'], spec['lambda_weight'],
+                                             args.tau, args.n)
+        if not torch.isfinite(loss):
+            raise RuntimeError('Non-finite objective during one-step TPT')
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        previous_scale = float(scaler.get_scale())
+        scaler.step(optimizer)
+        scaler.update()
+        if float(scaler.get_scale()) >= previous_scale:
+            diagnostics = {key: value.detach().item() for key, value in terms.items()}
+            diagnostics.update(
+                amp_scale=float(scaler.get_scale()),
+                amp_retries=retries,
+                prompt_update_l2=(model.prompt_learner.ctx.detach() - theta0).double().norm().item(),
+            )
+            return selected.detach(), diagnostics
+        retries += 1
+        if retries >= 16:
+            raise RuntimeError(
+                'One-step TPT kept overflowing after AMP scale recovery; '
+                f'last scale={scaler.get_scale():g}, retries={retries}'
+            )
+
+
+def build_tasks(args):
+    criteria = getattr(args, 'selection_criteria', [DEFAULT_SELECTION_CRITERION])
+    selections = resolve_selection_settings(args)
+    tasks = []
+    for parent in base.build_tasks(args):
+        seed_root = Path(parent['task_root'])
+        for selection in selections:
+            for criterion in criteria:
+                selection_label = 'selection_' + criterion
+                for loss_function in args.loss_functions:
+                    weights = args.lambdas if loss_function in WEIGHTED_LOSSES else [None]
+                    for weight in weights:
+                        spec = dict(parent)
+                        spec['args'] = {**parent['args'], **selection}
+                        label = 'loss_' + loss_function
+                        if weight is not None:
+                            label += '__lambda_' + shared.rate_slug(weight)
+                        task_dir = seed_root.parent / selection['selection_key'] / selection_label / label / seed_root.name
+                        spec.update(**selection,
+                                    selection_criterion=criterion,
+                                    selection_definition=SELECTION_CRITERIA[criterion],
+                                    loss_function=loss_function, lambda_weight=weight,
+                                    task_root=str(task_dir),
+                                    loss_definition=LOSS_FUNCTIONS[loss_function], loss_protocol=LOSS_PROTOCOL)
+                        # Energy is part of optimization even if its evaluation plots are disabled.
+                        spec['energy_definition'] = base.DEFINITION
+                        tasks.append(spec)
+    return tasks
+
+
+average_seeds = partial(base.average_seeds, extra_keys=IDENTITY_FIELDS)
+write_summaries = partial(base.write_summaries, averager=average_seeds)
+
+
+def accuracy_row(result):
+    keys = ('model', 'dataset', 'seed', 'learning_rate', 'tau', 'n', *IDENTITY_FIELDS,
+            'samples', 'zero_shot_top1', 'tpt_top1')
+    defaults = {
+        'selection_key': 'default',
+        'selection_count': result.get('args', {}).get('selection_count') if isinstance(result.get('args'), dict) else None,
+        'selection_criterion': DEFAULT_SELECTION_CRITERION,
+    }
+    row = {key: result.get(key, defaults[key]) if key in defaults else result[key] for key in keys}
+    row['top1_gain'] = row['tpt_top1'] - row['zero_shot_top1']
+    return row
+
+
+def write_task_accuracy(root, records, result):
+    result['accuracy_transition_counts'] = {
+        group: sum(r['accuracy_transition'] == group for r in records) for group in shared.ACCURACY_TRANSITIONS}
+    result['optimizer_loss_mean'] = statistics.mean(r['optimizer_loss'] for r in records)
+    result['samples_with_prompt_update'] = sum(r['prompt_update_l2'] > 0 for r in records)
+    base.write_tables(root, 'accuracy_results', [accuracy_row(result)])
+
+
+def _formula_label(loss_name, lambda_weight):
+    base_label = accuracy_plots.ALL_LOSS_LABELS.get(loss_name, loss_name)
+    if lambda_weight is None:
+        return base_label
+    return f'{base_label} (λ={float(lambda_weight):g})'
+
+
+def _accuracy_sort_key(row):
+    criteria_order = list(SELECTION_CRITERIA)
+    loss_order = list(accuracy_plots.ALL_LOSS_LABELS)
+    criterion = row.get('selection_criterion') or DEFAULT_SELECTION_CRITERION
+    loss_name = row['loss_function']
+    return (
+        str(row['dataset']),
+        str(row['model']),
+        float(row['learning_rate']),
+        float(row['tau']),
+        int(row['n']),
+        str(row.get('selection_key') or 'default'),
+        criteria_order.index(criterion) if criterion in criteria_order else len(criteria_order),
+        criterion,
+        loss_order.index(loss_name) if loss_name in loss_order else len(loss_order),
+        loss_name,
+        -1.0 if row.get('lambda_weight') is None else float(row['lambda_weight']),
+        int(row.get('seed', -1)),
+    )
+
+
+def _bold_if(text: str, active: bool) -> str:
+    return f'**{text}**' if active else text
+
+
+def _selection_display(selection_key, selection_count):
+    key = selection_key or 'default'
+    return f'{key} (k={selection_count})' if selection_count is not None else str(key)
+
+
+def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned_total: int | None = None) -> str:
+    """Render live-updated Markdown with overall table, categorized sub-tables, and bolded best accuracies."""
+    ordered = sorted(rows, key=_accuracy_sort_key)
+    if not ordered:
+        return '# TPT Loss Function 准确率汇总\n\n暂无已完成任务。\n'
+
+    global_best = max(r['tpt_top1'] for r in ordered)
+    is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
+    global_winners = [r for r in ordered if is_global_best(r['tpt_top1'])]
+
+    if planned_total is not None:
+        status_text = (
+            f'已完成（**{len(ordered)} / {planned_total}** 个任务）'
+            if complete and len(ordered) == planned_total
+            else f'进行中（已完成 **{len(ordered)} / {planned_total}** 个任务；每完成 1 个任务实时追加并刷新最优 Acc）'
+        )
+    else:
+        status_text = f"{'已完成' if complete else '部分已完成'}（共 **{len(ordered)}** 个任务）"
+
+    lines = [
+        '# TPT Loss Function 准确率汇总',
+        '',
+        f'- **运行状态**：{status_text}',
+        f'- **当前全局最优 TPT Top-1**：**{global_best * 100:.2f}%**（`{global_best:.6f}`）',
+    ]
+    for winner in global_winners:
+        lines.append(
+            f"  - `{winner['dataset']}` | `{winner['model']}` | `seed={winner['seed']}` | `n={winner['n']}` | "
+            f"`LR={winner['learning_rate']:g}` | `τ={winner['tau']:g}` | "
+            f"`{_selection_display(winner.get('selection_key'), winner.get('selection_count'))}` | "
+            f"`selection={winner['selection_criterion']}` | **{_formula_label(winner['loss_function'], winner['lambda_weight'])}** "
+            f"（Zero-Shot `{winner['zero_shot_top1']*100:.2f}%`，增益 **{winner['top1_gain']*100:+.2f} pp**）"
+        )
+    lines += [
+        '',
+        '> 注：Markdown 表格展示百分比（`%`）与百分点增益（`pp`），**粗体**表示对应范围内的当前最高 TPT Top-1（`★` 标出全局最高）；完整 `0..1` 浮点数值同步保存在同目录 `accuracy_results.json` 与 `accuracy_results.csv`。',
+        '',
+    ]
+
+    # Group by (dataset, model, lr, tau, n, selection_key, selection_count, seed, selection_criterion)
+    criterion_groups: dict[tuple, list[dict]] = defaultdict(list)
+    parent_groups: dict[tuple, list[dict]] = defaultdict(list)
+    dataset_groups: dict[str, list[dict]] = defaultdict(list)
+    for row in ordered:
+        c_key = (
+            row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
+            row.get('selection_key') or 'default', row.get('selection_count'),
+            row['seed'], row['selection_criterion'],
+        )
+        p_key = (
+            row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
+            row.get('selection_key') or 'default', row.get('selection_count'), row['seed'],
+        )
+        criterion_groups[c_key].append(row)
+        parent_groups[p_key].append(row)
+        dataset_groups[row['dataset']].append(row)
+
+    lines += [
+        '## 1. 各分组当前最优速览',
+        '',
+        '| 数据集 | 模型 | seed | n | LR | τ | 视图规模 | 筛选凭据 | 已完成数 | Zero-Shot (%) | 当前组内最优 Loss | 当前最优 TPT Top-1 (%) | 较 Zero-Shot (pp) | 较同组 H (pp) |',
+        '| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |',
+    ]
+    for c_key, group in criterion_groups.items():
+        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion = c_key
+        cat_best = max(r['tpt_top1'] for r in group)
+        winners = [r for r in group if math.isclose(r['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)]
+        entropy_base = next((r['tpt_top1'] for r in group if r['loss_function'] == 'entropy'), None)
+        winner_names = ' / '.join(_formula_label(w['loss_function'], w['lambda_weight']) for w in winners)
+        star = ' ★' if is_global_best(cat_best) else ''
+        gain_zs = winners[0]['top1_gain'] * 100
+        gain_h = 'n/a' if entropy_base is None else f'**{(cat_best - entropy_base) * 100:+.2f}**'
+        lines.append(
+            f"| {dataset} | {model} | {seed} | {n} | {lr:g} | {tau:g} | {_selection_display(sel_key, sel_cnt)} | "
+            f"`{criterion}` | {len(group)} | {winners[0]['zero_shot_top1']*100:.2f}% | "
+            f"**{winner_names}** | **{cat_best*100:.2f}%{star}** | **{gain_zs:+.2f}** | {gain_h} |"
+        )
+
+    if len(dataset_groups) > 1:
+        lines += [
+            '',
+            '### 按数据集当前最优速览',
+            '',
+            '| 数据集 | 已完成任务数 | Zero-Shot (%) | 当前数据集最优配置 | 当前最优 TPT Top-1 (%) | 较 Zero-Shot (pp) |',
+            '| --- | ---: | ---: | --- | ---: | ---: |',
+        ]
+        for dataset, d_rows in dataset_groups.items():
+            d_best = max(r['tpt_top1'] for r in d_rows)
+            d_win = next(r for r in d_rows if math.isclose(r['tpt_top1'], d_best, rel_tol=0.0, abs_tol=1e-12))
+            cfg_desc = (
+                f"{d_win['model']} | seed={d_win['seed']} | n={d_win['n']} | "
+                f"{d_win['selection_criterion']} | {_formula_label(d_win['loss_function'], d_win['lambda_weight'])}"
+            )
+            lines.append(
+                f"| {dataset} | {len(d_rows)} | {d_win['zero_shot_top1']*100:.2f}% | **{cfg_desc}** | "
+                f"**{d_best*100:.2f}%** | **{d_win['top1_gain']*100:+.2f}** |"
+            )
+
+    lines += [
+        '',
+        '## 2. 总结果（全部已完成任务）',
+        '',
+        '| 数据集 | 模型 | seed | LR | τ | n | 视图规模 | 筛选凭据 | loss_function | λ | 公式 | 样本数 | Zero-Shot (%) | TPT Top-1 (%) | 较 Zero-Shot (pp) |',
+        '| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |',
+    ]
+    for row in ordered:
+        best = is_global_best(row['tpt_top1'])
+        lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
+        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        acc_str = f"{row['tpt_top1']*100:.2f}%{' ★' if best else ''}"
+        gain_str = f"{row['top1_gain']*100:+.2f}"
+        lines.append(
+            f"| {row['dataset']} | {row['model']} | {row['seed']} | {row['learning_rate']:g} | {row['tau']:g} | "
+            f"{row['n']} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
+            f"`{row['selection_criterion']}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
+            f"{_bold_if(formula, best)} | {row['samples']} | {row['zero_shot_top1']*100:.2f}% | "
+            f"{_bold_if(acc_str, best)} | {_bold_if(gain_str, best)} |"
+        )
+
+    lines += ['', '## 3. 分类别结果：按视图筛选凭据（By Selection Criterion）', '']
+    for idx, (c_key, group) in enumerate(criterion_groups.items(), 1):
+        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion = c_key
+        cat_best = max(r['tpt_top1'] for r in group)
+        entropy_base = next((r['tpt_top1'] for r in group if r['loss_function'] == 'entropy'), None)
+        winners = [r for r in group if math.isclose(r['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)]
+        winner_text = ' / '.join(_formula_label(w['loss_function'], w['lambda_weight']) for w in winners)
+        lines += [
+            f'### 3.{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={criterion}`',
+            '',
+            f"- 已完成 **{len(group)}** 个目标 | Zero-Shot = `{group[0]['zero_shot_top1']*100:.2f}%` | "
+            f"当前组内最优：**{winner_text}**（**{cat_best*100:.2f}%**，较 Zero-Shot **{winners[0]['top1_gain']*100:+.2f} pp**）",
+            '',
+            '| loss_function | λ | 公式 | 样本数 | Zero-Shot (%) | TPT Top-1 (%) | 较 Zero-Shot (pp) | 较同组 H (pp) |',
+            '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |',
+        ]
+        for row in group:
+            best = math.isclose(row['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)
+            lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
+            formula = _formula_label(row['loss_function'], row['lambda_weight'])
+            star = ' ★' if is_global_best(row['tpt_top1']) else ''
+            acc_str = f"{row['tpt_top1']*100:.2f}%{star}"
+            gain_zs = f"{row['top1_gain']*100:+.2f}"
+            gain_h = 'n/a' if entropy_base is None else f"{(row['tpt_top1'] - entropy_base)*100:+.2f}"
+            lines.append(
+                f"| {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | {_bold_if(formula, best)} | "
+                f"{row['samples']} | {row['zero_shot_top1']*100:.2f}% | {_bold_if(acc_str, best)} | "
+                f"{_bold_if(gain_zs, best)} | {_bold_if(gain_h, best) if gain_h != 'n/a' else gain_h} |"
+            )
+        lines.append('')
+
+    lines += ['## 4. 分类别结果：按 Loss 目标跨筛选凭据对比（By Loss Function）', '']
+    loss_order = list(accuracy_plots.ALL_LOSS_LABELS)
+    criteria_order = list(SELECTION_CRITERIA)
+    for idx, (p_key, group) in enumerate(parent_groups.items(), 1):
+        dataset, model, lr, tau, n, sel_key, sel_cnt, seed = p_key
+        criteria = sorted(
+            {r['selection_criterion'] for r in group},
+            key=lambda c: (criteria_order.index(c) if c in criteria_order else len(criteria_order), c),
+        )
+        methods = sorted(
+            {(r['loss_function'], r['lambda_weight']) for r in group},
+            key=lambda pair: (
+                loss_order.index(pair[0]) if pair[0] in loss_order else len(loss_order),
+                pair[0],
+                -1.0 if pair[1] is None else float(pair[1]),
+            ),
+        )
+        by_cell = {(r['loss_function'], r['lambda_weight'], r['selection_criterion']): r for r in group}
+        setting_best = max(r['tpt_top1'] for r in group)
+        header_cols = ' | '.join(f'`{c}` (%)' for c in criteria)
+        sep_cols = ' | '.join('---:' for _ in criteria)
+        lines += [
+            f'### 4.{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}`',
+            '',
+            f'| Loss 公式 | loss_function | λ | {header_cols} | 该 Loss 当前最优 (%) | 最优筛选凭据 |',
+            f'| --- | --- | ---: | {sep_cols} | ---: | --- |',
+        ]
+        for loss_name, lam in methods:
+            present = [by_cell[(loss_name, lam, c)] for c in criteria if (loss_name, lam, c) in by_cell]
+            row_best = max(r['tpt_top1'] for r in present)
+            is_setting_best = math.isclose(row_best, setting_best, rel_tol=0.0, abs_tol=1e-12)
+            best_criteria = [
+                c for c in criteria
+                if (loss_name, lam, c) in by_cell and math.isclose(by_cell[(loss_name, lam, c)]['tpt_top1'], row_best, rel_tol=0.0, abs_tol=1e-12)
+            ]
+            cells = []
+            for c in criteria:
+                cell = by_cell.get((loss_name, lam, c))
+                if cell is None:
+                    cells.append('—')
+                else:
+                    win = math.isclose(cell['tpt_top1'], row_best, rel_tol=0.0, abs_tol=1e-12)
+                    star = ' ★' if is_global_best(cell['tpt_top1']) else ''
+                    cells.append(_bold_if(f"{cell['tpt_top1']*100:.2f}%{star}", win))
+            lam_str = '—' if lam is None else f'{lam:g}'
+            formula = _formula_label(loss_name, lam)
+            best_star = ' ★' if is_global_best(row_best) else ''
+            lines.append(
+                f"| {_bold_if(formula, is_setting_best)} | {_bold_if(loss_name, is_setting_best)} | "
+                f"{_bold_if(lam_str, is_setting_best)} | {' | '.join(cells)} | "
+                f"**{row_best*100:.2f}%{best_star}** | {', '.join(f'`{c}`' for c in best_criteria)} |"
+            )
+        lines.append('')
+
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = True) -> str:
+    """Render cross-seed mean ± SD Markdown with overall + categorized sub-tables and bolded best accuracies."""
+    ordered = sorted(averages, key=_accuracy_sort_key)
+    if not ordered:
+        return '# TPT Loss Function 跨 Seed 平均准确率汇总\n\n暂无已完成全部配置 seed 的组合。\n'
+
+    global_best = max(r['tpt_top1_mean'] for r in ordered)
+    is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
+    winners = [r for r in ordered if is_global_best(r['tpt_top1_mean'])]
+
+    lines = [
+        '# TPT Loss Function 跨 Seed 平均准确率汇总',
+        '',
+        f"- **运行状态**：{'已完成' if complete else '进行中（仅展示当前已完成全部配置 seed 的方法）'}（共 **{len(ordered)}** 个方法组合）",
+        f"- **当前全局最优平均 TPT Top-1**：**{global_best*100:.2f}%**（`{global_best:.6f}`）",
+    ]
+    for w in winners:
+        sd_note = '' if w['tpt_top1_seed_std'] is None else f" ± {w['tpt_top1_seed_std']*100:.2f}%"
+        lines.append(
+            f"  - `{w['dataset']}` | `{w['model']}` | `seeds={w['seeds']}` | `n={w['n']}` | "
+            f"`{_selection_display(w.get('selection_key'), w.get('selection_count'))}` | "
+            f"`selection={w['selection_criterion']}` | **{_formula_label(w['loss_function'], w['lambda_weight'])}** "
+            f"（**{w['tpt_top1_mean']*100:.2f}%{sd_note}**，较 Zero-Shot **{w['top1_gain_mean']*100:+.2f} pp**）"
+        )
+    lines += [
+        '',
+        '## 1. 总结果（全部已完成组合）',
+        '',
+        '| 数据集 | 模型 | seeds | LR | τ | n | 视图规模 | 筛选凭据 | loss_function | λ | 公式 | Zero-Shot 均值 (%) | TPT Top-1 均值 (%) | Seed SD (pp, ddof=1) | 平均增益 (pp) |',
+        '| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |',
+    ]
+    for row in ordered:
+        best = is_global_best(row['tpt_top1_mean'])
+        lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
+        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        sd_str = 'n/a' if row['tpt_top1_seed_std'] is None else f"{row['tpt_top1_seed_std']*100:.2f}"
+        acc_str = f"{row['tpt_top1_mean']*100:.2f}%{' ★' if best else ''}"
+        gain_str = f"{row['top1_gain_mean']*100:+.2f}"
+        lines.append(
+            f"| {row['dataset']} | {row['model']} | {row['seeds']} | {row['learning_rate']:g} | {row['tau']:g} | "
+            f"{row['n']} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
+            f"`{row['selection_criterion']}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
+            f"{_bold_if(formula, best)} | {row['zero_shot_top1_mean']*100:.2f}% | {_bold_if(acc_str, best)} | "
+            f"{sd_str} | {_bold_if(gain_str, best)} |"
+        )
+
+    criterion_groups: dict[tuple, list[dict]] = defaultdict(list)
+    for row in ordered:
+        c_key = (
+            row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
+            row.get('selection_key') or 'default', row.get('selection_count'), row['selection_criterion'],
+        )
+        criterion_groups[c_key].append(row)
+
+    lines += ['', '## 2. 分类别结果：按视图筛选凭据（By Selection Criterion）', '']
+    for idx, (c_key, group) in enumerate(criterion_groups.items(), 1):
+        dataset, model, lr, tau, n, sel_key, sel_cnt, criterion = c_key
+        cat_best = max(r['tpt_top1_mean'] for r in group)
+        entropy_base = next((r['tpt_top1_mean'] for r in group if r['loss_function'] == 'entropy'), None)
+        lines += [
+            f'### 2.{idx} `{dataset}` | `{model}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={criterion}`',
+            '',
+            '| loss_function | λ | 公式 | seeds | Zero-Shot 均值 (%) | TPT Top-1 均值 (%) | Seed SD (pp) | 较 Zero-Shot (pp) | 较同组 H (pp) |',
+            '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |',
+        ]
+        for row in group:
+            best = math.isclose(row['tpt_top1_mean'], cat_best, rel_tol=0.0, abs_tol=1e-12)
+            lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
+            formula = _formula_label(row['loss_function'], row['lambda_weight'])
+            sd_str = 'n/a' if row['tpt_top1_seed_std'] is None else f"{row['tpt_top1_seed_std']*100:.2f}"
+            star = ' ★' if is_global_best(row['tpt_top1_mean']) else ''
+            acc_str = f"{row['tpt_top1_mean']*100:.2f}%{star}"
+            gain_zs = f"{row['top1_gain_mean']*100:+.2f}"
+            gain_h = 'n/a' if entropy_base is None else f"{(row['tpt_top1_mean'] - entropy_base)*100:+.2f}"
+            lines.append(
+                f"| {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | {_bold_if(formula, best)} | "
+                f"{row['seeds']} | {row['zero_shot_top1_mean']*100:.2f}% | {_bold_if(acc_str, best)} | {sd_str} | "
+                f"{_bold_if(gain_zs, best)} | {_bold_if(gain_h, best) if gain_h != 'n/a' else gain_h} |"
+            )
+        lines.append('')
+
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def _write_accuracy_export(directory: Path, name: str, rows: list[dict], markdown_text: str) -> None:
+    shared.atomic_write_json(artifact_path(directory / (name + '.json')), rows)
+    shared.write_csv(artifact_path(directory / (name + '.csv')), rows)
+    shared.atomic_write_text(artifact_path(directory / (name + '.md')), markdown_text)
+
+
+def write_accuracy_summaries(root, results, seeds, *, complete=True, planned_total=None):
+    rows = sorted((accuracy_row(result) for result in results), key=_accuracy_sort_key)
+    if not rows:
+        return
+    by_dataset_seed = defaultdict(list)
+    for row in rows:
+        by_dataset_seed[(row['dataset'], row['seed'])].append(row)
+    for (dataset, seed), subset in by_dataset_seed.items():
+        _write_accuracy_export(
+            root / 'summary' / 'by_dataset' / dataset / f'seed_{seed}',
+            'accuracy_results',
+            subset,
+            format_accuracy_markdown(subset, complete=complete),
+        )
+    _write_accuracy_export(
+        root / 'summary',
+        'accuracy_results',
+        rows,
+        format_accuracy_markdown(rows, complete=complete, planned_total=planned_total),
+    )
+
+    keys = ('model', 'dataset', 'learning_rate', 'tau', 'n', *IDENTITY_FIELDS)
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row[k] for k in keys), []).append(row)
+    averages = []
+    for identity, group in groups.items():
+        actual_seeds = [r['seed'] for r in group]
+        if len(actual_seeds) != len(set(actual_seeds)):
+            raise ValueError('Missing or duplicate accuracy seeds')
+        if set(actual_seeds) != set(seeds):
+            if complete:
+                raise ValueError('Missing or duplicate accuracy seeds')
+            continue
+        group.sort(key=lambda row: seeds.index(row['seed']))
+        average = {**dict(zip(keys, identity)), 'seeds': seeds, 'seed_count': len(seeds),
+                   'samples_per_seed': [r['samples'] for r in group]}
+        for metric in ('zero_shot_top1', 'tpt_top1', 'top1_gain'):
+            values = [r[metric] for r in group]
+            average[metric + '_mean'] = statistics.mean(values)
+            average[metric + '_seed_std'] = statistics.stdev(values) if len(values) > 1 else None
+        averages.append(average)
+    averages.sort(key=_accuracy_sort_key)
+    if complete or averages:
+        _write_accuracy_export(
+            root / 'summary',
+            'average_accuracy_results',
+            averages,
+            format_average_accuracy_markdown(averages, complete=complete),
+        )
+
+
+def write_accuracy_plots(root):
+    root = Path(root)
+    output = root / 'summary/plots/loss_accuracy'
+    snapshot = artifact_path(root / 'accuracy_plot_config.yaml')
+    saved = output / 'plot_config.json'
+    config = saved if saved.is_file() else snapshot if snapshot.is_file() else accuracy_plots.DEFAULT_CONFIG
+    return accuracy_plots.make_bundle(artifact_path(root / 'summary/average_accuracy_results.json'), config, output)
+
+
+def evaluate_task(spec):
+    return base.evaluate_task(spec, adaptation=adapt, identity_fields=IDENTITY_FIELDS,
+                              result_writer=write_task_accuracy)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    worker_parser = argparse.ArgumentParser(add_help=False)
+    worker_parser.add_argument('--task-config', type=Path)
+    worker, remaining = worker_parser.parse_known_args(argv)
+    if worker.task_config:
+        if remaining:
+            worker_parser.error(f'Unexpected worker arguments: {remaining}')
+        evaluate_task(json.loads(worker.task_config.read_text()))
+        return
+    args, source = parse_args(argv)
+    args.output_root.mkdir(parents=True, exist_ok=False)
+    if args.plot['enabled']:
+        destination = artifact_path(args.output_root / 'plot_config.yaml')
+        shutil.copy2(args.plot['config'], writable(destination))
+        args.plot['config'] = destination
+        shutil.copy2(accuracy_plots.DEFAULT_CONFIG,
+                     writable(artifact_path(args.output_root / 'accuracy_plot_config.yaml')))
+    payload = {**shared.json_ready(vars(args)), 'source_config': str(source), 'command': argv,
+               'energy_definition': base.DEFINITION, 'entropy_definition': base.ENTROPY_DEFINITION,
+               'selection_criteria_definitions': SELECTION_CRITERIA,
+               'loss_definitions': LOSS_FUNCTIONS, 'loss_protocol': LOSS_PROTOCOL,
+               'summary_quantities': ['delta', '0', '1'], 'tta_steps': 1,
+               'torch_version': str(torch.__version__),
+               'output_layout': 'dataset/n/model_lr/selection_key/selection_criterion/loss_lambda/seed/categories_v1',
+               'scheduler': 'shared_queue_one_task_per_gpu_with_uuid_lock_shared_with_experiment_15',
+               'source_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                 for p in (__file__, base.__file__, shared.__file__, base.plots.__file__, accuracy_plots.__file__)}}
+    shared.atomic_write_text(artifact_path(args.output_root / 'resolved_config.yaml'), yaml.safe_dump(payload, sort_keys=False))
+    try:
+        specs = build_tasks(args)
+        shared.atomic_write_json(artifact_path(args.output_root / 'task_plan.json'), specs)
+        print(f'[INFO] Scheduling {len(specs)} loss-function tasks across {len(args.devices)} devices', flush=True)
+        results = base.run_tasks(
+            args,
+            specs,
+            entrypoint=Path(__file__),
+            summary_writer=write_summaries,
+            result_writer=partial(write_accuracy_summaries, planned_total=len(specs)),
+        )
+        write_accuracy_summaries(args.output_root, results, args.seeds, complete=True, planned_total=len(specs))
+        partition_summaries(args.output_root)
+        if args.plot['enabled']:
+            write_accuracy_plots(args.output_root)
+        shared.atomic_write_json(artifact_path(args.output_root / 'COMPLETED.json'), {'tasks': len(results), 'status': 'complete'})
+        print(f'[SUCCESS] TPT loss comparison: {args.output_root}', flush=True)
+    except Exception as error:
+        shared.atomic_write_json(artifact_path(args.output_root / 'FAILED.json'), {'error': str(error)})
+        raise
+
+
+if __name__ == '__main__':
+    main()
