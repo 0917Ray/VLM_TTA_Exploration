@@ -23,6 +23,11 @@ from matplotlib.patches import FancyBboxPatch, Polygon, Rectangle, StepPatch
 from matplotlib.legend_handler import HandlerBase
 import numpy as np
 
+try:
+    import fontTools.subset  # noqa: F401 — ensure cmap.closure_glyphs is bound before any sys.modules patch
+except ImportError:  # pragma: no cover
+    pass
+
 LINE_PALETTE = ['#004E51', '#971B49', '#4C79A2', '#BE8747', '#80587E']
 BAR_PALETTE = ['#9BBEC0', '#4C79A2', '#CC95A1', '#80587E', '#971B49']
 PUBLICATION_DEFAULTS = {

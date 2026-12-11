@@ -51,6 +51,19 @@ from evaluate_tpt import (
     load_class_names,
     set_seed,
 )
+from runtime_optimizations import (
+    GPUViewAugmenter,
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    dataloader_worker_init,
+    expand_device_slots,
+    stratified_subset_indices,
+    unpack_views_batch,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
+
+configure_cpu_threads(2)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -79,9 +92,9 @@ LOSS_LABELS = {
 }
 CONFIG_KEYS = {
     "data_root", "class_index", "class_names", "model_root", "output_root",
-    "idea", "run_name", "datasets", "models", "devices", "seeds",
-    "learning_rates", "num_workers", "views", "selection_fraction",
-    "weight_decay", "prompt_init", "resolution", "print_frequency", "limit",
+    "idea", "run_name", "datasets", "models", "devices", "workers_per_gpu", "seeds",
+    "learning_rates", "num_workers", "views", "gpu_augment", "selection_fraction",
+    "weight_decay", "prompt_init", "resolution", "print_frequency", "limit", "subset_ratio",
     "loss_tolerance", "log_file", "plot",
 }
 DEFAULTS: dict[str, Any] = {
@@ -95,14 +108,17 @@ DEFAULTS: dict[str, Any] = {
     "datasets": ["imagenet-a"],
     "models": ["ViT-B/16"],
     "devices": [f"cuda:{index}" for index in range(4)],
+    "workers_per_gpu": 1,
     "seeds": [123],
     "learning_rates": [0.003],
     "num_workers": 2,
     "views": 64,
+    "gpu_augment": False,
     "selection_fraction": 0.1,
     "weight_decay": 0.01,
     "prompt_init": "a photo of a",
     "resolution": 224,
+    "subset_ratio": None,
     "print_frequency": 100,
     "limit": None,
     "loss_tolerance": 1e-8,
@@ -166,16 +182,19 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--devices", nargs="+")
+    parser.add_argument("--workers-per-gpu", type=int)
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--learning-rates", type=float, nargs="+")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--views", type=int)
+    parser.add_argument("--gpu-augment", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--selection-fraction", type=float)
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--prompt-init")
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--print-frequency", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--subset-ratio", type=float)
     parser.add_argument("--loss-tolerance", "--delta", dest="loss_tolerance", type=float)
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
     cli = parser.parse_args(argv)
@@ -255,10 +274,15 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     values["loss_tolerance"] = float(tolerance)
     if not isinstance(values["prompt_init"], str) or not values["prompt_init"].strip():
         raise SystemExit("prompt_init must be a non-empty string")
+    values["workers_per_gpu"] = validate_workers_per_gpu(values["workers_per_gpu"])
+    if not isinstance(values["gpu_augment"], bool):
+        raise SystemExit("gpu_augment must be true or false")
     if values["limit"] is not None and (
             not isinstance(values["limit"], int) or isinstance(values["limit"], bool) or
             values["limit"] < 1):
         raise SystemExit("limit must be a positive integer or null")
+    values["subset_ratio"] = validate_subset_and_limit(values["subset_ratio"], values["limit"])
+    values["idea"] = apply_subset_idea_guard(values["idea"], values["subset_ratio"])
 
     plot = {**DEFAULTS["plot"], **values.get("plot", {})}
     if set(plot) - {"enabled", "config"}:
@@ -560,7 +584,9 @@ def evaluate_task(
 
     class_index = load_class_index(Path(args.class_index))
     all_names = load_class_names(Path(args.class_names))
-    transform = TPTTransform(args.resolution, args.views, True)
+    use_gpu_augment = bool(getattr(args, "gpu_augment", False) and args.views > 1)
+    transform = TPTTransform(args.resolution, args.views, True, gpu_augment=use_gpu_augment)
+    gpu_augmenter = GPUViewAugmenter(args.resolution, args.views) if use_gpu_augment else None
     full_dataset = IdentifiedVariantDataset(
         Path(args.data_root) / dataset_name, dataset_name, class_index, transform
     )
@@ -568,8 +594,13 @@ def evaluate_task(
     candidate_names = [all_names[index] for index in candidate_indices]
     global_to_local = {global_index: local_index for local_index, global_index in enumerate(candidate_indices)}
     dataset: Dataset = full_dataset
+    subset_ratio = getattr(args, "subset_ratio", None)
     if args.limit is not None:
         dataset = Subset(full_dataset, range(min(args.limit, len(full_dataset))))
+    elif subset_ratio is not None and subset_ratio < 1.0 and hasattr(full_dataset, "samples"):
+        sub_indices = stratified_subset_indices(full_dataset.samples, subset_ratio, seed)
+        if sub_indices is not None:
+            dataset = Subset(full_dataset, sub_indices)
 
     checkpoint = Path(args.model_root) / MODEL_FILES[model_name]
     if not checkpoint.is_file():
@@ -589,6 +620,7 @@ def evaluate_task(
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda",
         "persistent_workers": args.num_workers > 0,
+        "worker_init_fn": dataloader_worker_init if args.num_workers > 0 else None,
         "generator": generator,
     }
     if args.num_workers > 0:
@@ -616,7 +648,8 @@ def evaluate_task(
     )
     with writable(incremental_path).open("w", encoding="utf-8", buffering=1) as incremental_stream:
         for view_list, labels, sample_ids in progress:
-            views = torch.cat(view_list, dim=0).to(device, non_blocking=True)
+            configure_cpu_threads(2)
+            views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
             true_label = int(labels.item())
             if true_label not in global_to_local:
                 raise RuntimeError(
@@ -626,8 +659,11 @@ def evaluate_task(
             with torch.no_grad():
                 model.reset()
 
-            # Both evaluations have identical original-view batch shape.
+            # Precompute all views once on TPTClassifier so pre/post evaluations
+            # share the exact same frozen original-view embedding without re-encoding.
             with torch.no_grad(), autocast_context(device):
+                if hasattr(model, "precompute_episode"):
+                    model.precompute_episode(views)
                 pre_canonical_logits = model(views[:1]).float()
             (
                 _initial_logits,
@@ -1096,7 +1132,8 @@ def main(argv: list[str] | None = None) -> None:
     logger.info("resolved arguments: %s", json_ready(vars(args)))
 
     jobs = build_jobs(args)
-    devices = args.devices[:min(len(args.devices), len(jobs))]
+    slot_devices = expand_device_slots(args.devices, getattr(args, "workers_per_gpu", 1))
+    devices = slot_devices[:min(len(slot_devices), len(jobs))]
     assignments = assign_jobs(jobs, devices)
     for device, device_jobs in zip(devices, assignments):
         logger.info("device assignment %s: %s", device, device_jobs)

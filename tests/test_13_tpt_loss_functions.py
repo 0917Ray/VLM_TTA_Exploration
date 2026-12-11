@@ -260,9 +260,11 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(args.loss_functions, ['energy', 'neg_delta_energy'])
             self.assertEqual(args.lambdas, [0., 2.])
             self.assertEqual(args.n, [1, 3])
-            # Default checked-in config parses with all nine active loss functions.
+            # Default checked-in config parses with valid active loss functions; DEFAULTS covers all.
             default_args, _ = experiment.parse_args(['--devices', 'cpu', '--no-plot'])
-            self.assertEqual(default_args.loss_functions, list(experiment.LOSS_FUNCTIONS))
+            self.assertEqual(experiment.DEFAULTS['loss_functions'], list(experiment.LOSS_FUNCTIONS))
+            self.assertTrue(default_args.loss_functions)
+            self.assertTrue(set(default_args.loss_functions) <= set(experiment.LOSS_FUNCTIONS))
             # Scalar selection_count or selection_fraction shorthand in YAML also works.
             path.write_text('devices:\n  - cpu\nselection_count: 3\n')
             args_scalar, _ = experiment.parse_args(['--config', str(path), '--no-plot'])
@@ -626,6 +628,253 @@ class AccuracyPlotTest(unittest.TestCase):
         for left, right in zip(bboxes, bboxes[1:]):
             self.assertGreater(right.x0 - left.x1, 0.0)
         accuracy_plots.plt.close(fig)
+
+    def test_combined_selection_criterion_side_padding_scales_with_bar_width(self):
+        group_width = 0.80
+        n_groups, n_series = 2, 15
+        slot = group_width / n_series
+        bar_width = slot * 0.86
+        left_bar_edge = -0.5 * group_width + 0.5 * (slot - bar_width)
+        right_bar_edge = (n_groups - 1) + 0.5 * group_width - 0.5 * (slot - bar_width)
+        edge_pad = min(0.16, 0.45 * bar_width)
+        self.assertLess(edge_pad, bar_width)
+        self.assertGreater(left_bar_edge - edge_pad, -0.45)
+        self.assertLess(right_bar_edge + edge_pad, 1.45)
+
+    def test_default_ylim_30_to_60_and_rejects_invalid_ylim(self):
+        loaded = accuracy_plots.load_config(accuracy_plots.DEFAULT_CONFIG)
+        self.assertEqual(loaded['axis']['ylim'], [30.0, 60.0])
+        with tempfile.TemporaryDirectory() as temp:
+            bad = Path(temp) / 'bad.yaml'
+            for raw in ('axis:\n  ylim: [60.0, 30.0]\n', 'axis:\n  ylim: [true, 60.0]\n', 'axis:\n  ylim: [30.0]\n'):
+                bad.write_text(raw, encoding='utf-8')
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    accuracy_plots.load_config(bad)
+
+    def test_high_delta_energy_selection_ranking_agreement_and_selection_summary_exports(self):
+        # Construct 4 views where low_entropy, low_energy, and high_delta_energy behave distinctly:
+        # view 0: high uniform positive logits -> lowest E, moderate H, small dE
+        # view 1: all zero logits -> highest H, zero dE
+        # view 2: strong single dominant positive logit [12, 1, 1] -> lowest H AND highest dE (n=1)
+        # view 3: negative sharp logits [-10, -14, -14] -> low H, but tiny dE because zeroing -10 to 0 raises exp(0)=1!
+        logits = torch.tensor([
+            [10.0, 9.8, 9.7],
+            [0.0, 0.0, 0.0],
+            [12.0, 1.0, 1.0],
+            [-10.0, -14.0, -14.0],
+        ], dtype=torch.float32, requires_grad=True)
+        sel_logits, idx_dE = experiment.select_views(logits, 1, criterion='high_delta_energy', tau=1.0, n=1)
+        self.assertEqual(idx_dE.tolist(), [2])
+        grad = torch.autograd.grad(sel_logits.sum(), logits, retain_graph=True)[0]
+        self.assertEqual(grad.nonzero()[:, 0].unique().tolist(), [2])
+
+        # Verify invalid n is rejected by select_views.
+        for bad_n in (0, 4, True):
+            with self.assertRaises(ValueError):
+                experiment.select_views(logits, 1, criterion='high_delta_energy', tau=1.0, n=bad_n)
+
+        # Verify ranking agreement against low_entropy:
+        # 1) self-agreement = +1.0; 2) high_entropy = -1.0; 3) high_delta_energy aligns positively on positive CLIP-scale logits.
+        clip_scale_logits = torch.tensor([
+            [32.0, 20.0, 19.0],  # sharpest -> lowest H, highest dE
+            [29.0, 26.0, 21.0],  # 2nd lowest H, 2nd highest dE
+            [27.0, 26.5, 25.0],  # 3rd lowest H, 3rd highest dE
+            [25.0, 25.0, 25.0],  # uniform -> highest H, lowest dE
+        ], dtype=torch.float64)
+        self_corr = experiment.compute_selection_rank_agreement(clip_scale_logits, 'low_entropy', tau=1.0, n=1)
+        self.assertEqual(self_corr['rank_kendall_tau_vs_low_entropy'], 1.0)
+        self.assertEqual(self_corr['rank_spearman_rho_vs_low_entropy'], 1.0)
+        opp_corr = experiment.compute_selection_rank_agreement(clip_scale_logits, 'high_entropy', tau=1.0, n=1)
+        self.assertAlmostEqual(opp_corr['rank_kendall_tau_vs_low_entropy'], -1.0)
+        self.assertAlmostEqual(opp_corr['rank_spearman_rho_vs_low_entropy'], -1.0)
+        hde_corr = experiment.compute_selection_rank_agreement(clip_scale_logits, 'high_delta_energy', tau=1.0, n=1)
+        self.assertAlmostEqual(hde_corr['rank_kendall_tau_vs_low_entropy'], 1.0)
+        self.assertAlmostEqual(hde_corr['rank_spearman_rho_vs_low_entropy'], 1.0)
+
+        # Constant views or single view gracefully report undefined_reason and None correlations.
+        const_corr = experiment.compute_selection_rank_agreement(torch.ones(4, 3), 'low_energy', tau=1.0, n=1)
+        self.assertIsNone(const_corr['rank_kendall_tau_vs_low_entropy'])
+        self.assertEqual(const_corr['rank_corr_undefined_reason'], 'constant_selection_scores')
+        one_corr = experiment.compute_selection_rank_agreement(torch.tensor([[3.0, 1.0, 0.0]]), 'low_energy', tau=1.0, n=1)
+        self.assertIsNone(one_corr['rank_kendall_tau_vs_low_entropy'])
+        self.assertEqual(one_corr['rank_corr_undefined_reason'], 'fewer_than_2_views')
+
+        # Auto-trigger inside adapt(): active iff len(selection_criteria) > 1.
+        device = torch.device('cpu')
+        raw_views = clip_scale_logits.float() - ToyClassifier().prompt_learner.ctx.detach()
+        spec = dict(selection_criterion='high_delta_energy', loss_function='entropy', lambda_weight=None, learning_rate=0.01)
+        single_args = SimpleNamespace(tau=1.0, n=1, selection_count=1, weight_decay=0.0, selection_criteria=['high_delta_energy'])
+        _, diag_single = experiment.adapt(ToyClassifier(), raw_views, spec, single_args, device, experiment.shared.make_scaler(device))
+        self.assertNotIn('rank_kendall_tau_vs_low_entropy', diag_single)
+
+        multi_args = SimpleNamespace(
+            tau=1.0, n=1, selection_count=1, weight_decay=0.0,
+            selection_criteria=['low_entropy', 'low_energy', 'high_delta_energy'],
+        )
+        _, diag_multi = experiment.adapt(ToyClassifier(), raw_views, spec, multi_args, device, experiment.shared.make_scaler(device))
+        self.assertAlmostEqual(diag_multi['rank_kendall_tau_vs_low_entropy'], 1.0)
+        self.assertAlmostEqual(diag_multi['rank_spearman_rho_vs_low_entropy'], 1.0)
+        self.assertEqual(diag_multi['rank_views'], 4)
+
+        # Verify write_task_accuracy + write_accuracy_summaries + 3-criterion plots.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            measured = base.compute_metrics(torch.tensor([5.0, 2.0, 1.0]), ['energy', 'entropy'])
+            results = []
+            criteria_configs = [
+                ('low_entropy', 0.90, -29.5, 0.85, 1.0, 1.0, ['wrong_to_correct', 'correct_to_correct', 'wrong_to_correct', 'correct_to_wrong']),
+                ('low_energy', 1.95, -30.4, 0.62, 0.35, 0.48, ['wrong_to_correct', 'correct_to_wrong', 'wrong_to_wrong', 'correct_to_wrong']),
+                ('high_delta_energy', 0.96, -29.6, 0.92, 0.88, 0.95, ['wrong_to_correct', 'correct_to_correct', 'wrong_to_correct', 'correct_to_correct']),
+            ]
+            for crit, h_sel, e_sel, de_sel, kt, sr, transitions in criteria_configs:
+                task_dir = root / f'selection_{crit}'
+                records = [
+                    dict(
+                        zero_shot_correct=t.startswith('correct_'),
+                        tpt_correct=t.endswith('_correct'),
+                        accuracy_transition=t,
+                        zero_shot=measured,
+                        tpt=measured,
+                        optimizer_entropy=h_sel,
+                        optimizer_energy=e_sel,
+                        optimizer_delta_energy=de_sel,
+                        optimizer_loss=h_sel,
+                        prompt_update_l2=0.02,
+                        rank_views=64,
+                        rank_kendall_tau_vs_low_entropy=kt,
+                        rank_spearman_rho_vs_low_entropy=sr,
+                        rank_corr_undefined_reason=None,
+                    )
+                    for t in transitions
+                ]
+                zs_acc = sum(r['zero_shot_correct'] for r in records) / len(records)
+                tpt_acc = sum(r['tpt_correct'] for r in records) / len(records)
+                res = dict(
+                    model='ViT-B/16', dataset='imagenet-a', seed=42, learning_rate=0.003, tau=1.0, n=3,
+                    selection_key='fraction_0p1', selection_count=6, selection_criterion=crit,
+                    loss_function='entropy', lambda_weight=None,
+                    samples=len(records), zero_shot_top1=zs_acc, tpt_top1=tpt_acc,
+                )
+                experiment.write_task_accuracy(task_dir, records, res)
+                results.append(res)
+
+            experiment.write_accuracy_summaries(root, results, [42], complete=True, planned_total=3)
+            sel_json = json.loads(artifact_path(root / 'summary/selection_summary.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(sel_json), 3)
+            by_crit = {r['selection_criterion']: r for r in sel_json}
+            self.assertEqual(by_crit['high_delta_energy']['wrong_to_correct'], 2)
+            self.assertEqual(by_crit['high_delta_energy']['correct_to_wrong'], 0)
+            self.assertEqual(by_crit['high_delta_energy']['net_correct_gain'], 2)
+            self.assertAlmostEqual(by_crit['high_delta_energy']['selected_delta_energy_mean'], 0.92)
+            self.assertAlmostEqual(by_crit['low_energy']['selected_energy_mean'], -30.4)
+
+            rank_json = json.loads(artifact_path(root / 'summary/selection_ranking_correlation.json').read_text(encoding='utf-8'))
+            self.assertEqual([r['selection_criterion'] for r in rank_json], ['low_entropy', 'low_energy', 'high_delta_energy'])
+            self.assertAlmostEqual(rank_json[2]['kendall_tau_mean'], 0.88)
+            self.assertAlmostEqual(rank_json[2]['spearman_rho_mean'], 0.95)
+
+            sel_md = artifact_path(root / 'summary/selection_summary.md').read_text(encoding='utf-8')
+            acc_md = artifact_path(root / 'summary/accuracy_results.md').read_text(encoding='utf-8')
+            for expected_col in ('选中视图平均熵', '选中视图平均 Energy', '纠错数 (W→C)', '误伤数 (C→W)', '净增样本', "Kendall's Tau", "Spearman's Rho"):
+                self.assertIn(expected_col, sel_md)
+                self.assertIn(expected_col, acc_md)
+
+            # Verify 3-criterion accuracy plots render cleanly.
+            style = root / 'style.yaml'
+            style.write_text('output:\n  dpi: 40\n  formats:\n    - png\n', encoding='utf-8')
+            plot_files = accuracy_plots.make_bundle(
+                artifact_path(root / 'summary/average_accuracy_results.json'), style, root / 'plots',
+            )
+            self.assertEqual(len(plot_files), 5)
+
+    def test_entropy_coalesces_across_n_and_high_delta_energy_locks_same_n_with_loss(self):
+        args = SimpleNamespace(
+            **{
+                **experiment.DEFAULTS,
+                'output_root': Path('/tmp/coalesce_check'),
+                'devices': ['cpu'],
+                'datasets': ['imagenet-a'],
+                'models': ['ViT-B/16'],
+                'seeds': [42],
+                'n': [1, 2, 3],
+                'learning_rates': [0.003],
+                'selection_criteria': ['low_entropy', 'low_energy', 'high_delta_energy'],
+                'loss_functions': ['entropy', 'entropy_minus_delta_energy', 'neg_delta_energy'],
+                'lambdas': [1.0],
+            }
+        )
+        specs = experiment.build_tasks(args)
+        # 1 dataset * 1 seed * 3 n * 3 criteria * 3 objectives = 27 task outputs.
+        self.assertEqual(len(specs), 27)
+        groups = base.group_specs_for_execution(args, specs, coalesce_key_fn=experiment.n_invariant_coalesce_key)
+        # (low_entropy, entropy) across n=[1,2,3] -> 1 GPU group (saves 2 runs)
+        # (low_energy, entropy) across n=[1,2,3] -> 1 GPU group (saves 2 runs)
+        # (high_delta_energy, entropy) depends on n via selection -> 3 separate GPU groups!
+        # All Delta Energy losses depend on n -> separate GPU groups!
+        # Total GPU runs = 27 - 4 = 23.
+        self.assertEqual(len(groups), 23)
+        coalesced = [g for g in groups if len(g) > 1]
+        self.assertEqual(len(coalesced), 2)
+        for g in coalesced:
+            self.assertEqual([s['n'] for s in g], [1, 2, 3])
+            self.assertTrue(all(s['loss_function'] == 'entropy' for s in g))
+            self.assertNotEqual(g[0]['selection_criterion'], 'high_delta_energy')
+
+        # Verify strict selection_n == loss_n == task_n for high_delta_energy + Delta Energy losses.
+        for s in specs:
+            if s['selection_criterion'] == 'high_delta_energy':
+                self.assertEqual(s['selection_n'], s['n'])
+                self.assertEqual(s['args']['n'], s['n'])
+                if s['loss_function'] in experiment.DELTA_ENERGY_LOSSES:
+                    self.assertEqual(s['loss_n'], s['n'])
+                    self.assertEqual(s['selection_n'], s['loss_n'])
+            else:
+                self.assertIsNone(s['selection_n'])
+
+        # Tampering with selection_n, loss_n, or args.n must immediately fail in resolve_task_n / adapt.
+        valid_hde = next(
+            s for s in specs
+            if s['selection_criterion'] == 'high_delta_energy' and s['loss_function'] == 'entropy_minus_delta_energy' and s['n'] == 2
+        )
+        self.assertEqual(experiment.resolve_task_n(valid_hde, SimpleNamespace(**valid_hde['args'])), 2)
+        for bad_override in ({'selection_n': 1}, {'loss_n': 3}, {'n': 1}):
+            tampered = {**valid_hde, **bad_override}
+            with self.subTest(bad_override=bad_override), self.assertRaises(ValueError):
+                experiment.resolve_task_n(tampered, SimpleNamespace(**valid_hde['args']))
+
+        # Verify adapt() computes distinct _per_n_diagnostics for coalesced entropy siblings in a single forward/step.
+        device = torch.device('cpu')
+        raw_views = torch.tensor([
+            [30.0, 25.0, 10.0],
+            [28.0, 27.0, 12.0],
+        ], dtype=torch.float32) - ToyClassifier().prompt_learner.ctx.detach()
+        primary_ent = dict(coalesced[0][0], sibling_specs=coalesced[0][1:])
+        p_args = SimpleNamespace(**{**primary_ent['args'], 'selection_count': 1})
+        _, diag = experiment.adapt(ToyClassifier(), raw_views, primary_ent, p_args, device, experiment.shared.make_scaler(device))
+        self.assertIn('_per_n_diagnostics', diag)
+        self.assertEqual(set(diag['_per_n_diagnostics']), {2, 3})
+        self.assertNotAlmostEqual(diag['optimizer_delta_energy'], diag['_per_n_diagnostics'][2]['optimizer_delta_energy'])
+
+        # Verify format_accuracy_markdown collapses n-invariant rows in Section 2 while keeping per-n baselines in Section 3.
+        md_rows = [
+            dict(
+                model='ViT-B/16', dataset='imagenet-a', seed=42, learning_rate=0.003, tau=1.0, n=n_val,
+                selection_key='count_1', selection_count=1, selection_criterion=crit,
+                loss_function=loss, lambda_weight=None, samples=100, zero_shot_top1=0.48,
+                tpt_top1=0.54 if (loss == 'entropy' and crit == 'low_entropy') else (0.53 + 0.005 * n_val),
+                top1_gain=0.06 if (loss == 'entropy' and crit == 'low_entropy') else (0.05 + 0.005 * n_val),
+            )
+            for n_val in (1, 2, 3)
+            for crit in ('low_entropy', 'high_delta_energy')
+            for loss in ('entropy', 'neg_delta_energy')
+        ]
+        md_text = experiment.format_accuracy_markdown(md_rows, complete=True, planned_total=len(md_rows))
+        sec2 = md_text.split('## 2. 总结果（全部已完成任务）')[1].split('## 3.')[0]
+        self.assertIn('| 1,2,3 | count_1 (k=1) | `low_entropy` | entropy |', sec2)
+        # Under high_delta_energy, entropy depends on n via selection, so n=1, 2, 3 stay separate in Section 2.
+        self.assertIn('| 1 | count_1 (k=1) | `high_delta_energy` | entropy |', sec2)
+        self.assertIn('| 3 | count_1 (k=1) | `high_delta_energy` |', sec2)
+
 
 
 if __name__ == '__main__':

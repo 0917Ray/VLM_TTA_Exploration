@@ -274,7 +274,8 @@ def write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
 def get_views(dataset: VariantDataset, index: int, seed: int, device: torch.device) -> tuple[torch.Tensor, int]:
     set_seed(seed)
     views, label = dataset[index]
-    return torch.stack(views).to(device), int(label)
+    stacked = views if torch.is_tensor(views) else torch.stack(views)
+    return stacked.to(device), int(label)
 
 
 def loss_and_gradient(model: TPTClassifier, views: torch.Tensor, target: int, objective: str) -> tuple[torch.Tensor, float, torch.Tensor]:
@@ -525,6 +526,14 @@ def jsonable(value: Any) -> Any:
 
 def task_environment(device_name: str) -> dict[str, str]:
     environment = os.environ.copy()
+    for name in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        environment.setdefault(name, "1")
     device = torch.device(device_name)
     if device.type != "cuda":
         environment["CUDA_VISIBLE_DEVICES"] = ""

@@ -79,7 +79,7 @@ def summarize(run, output, config_path=None):
         source_hashes[str(path.relative_to(run))] = hashlib.sha256(path.read_bytes()).hexdigest()
     remember(config_file)
     remember(plan_file)
-    statuses, rows, metric_rows = [], [], []
+    statuses, rows, metric_rows, completed_results = [], [], [], []
     missing_task_plots = []
     for spec in plan:
         relative = Path(spec['task_root']).relative_to(config['output_root'])
@@ -119,6 +119,7 @@ def summarize(run, output, config_path=None):
         if any(r['count'] != samples for r in measured if r['group'] == 'all'):
             raise ValueError(f'Measurement sample count disagrees with result: {task}')
         rows.append(row)
+        completed_results.append(result)
         metric_rows.extend(measured)
         expected = 6 * len(spec['args']['metrics'])
         if any(len(list((task / 'plots' / ext).glob('*.' + ext))) != expected for ext in ('png', 'pdf')):
@@ -126,12 +127,30 @@ def summarize(run, output, config_path=None):
     if not rows:
         raise ValueError('No completed tasks to summarize')
     output.mkdir(parents=True)
+    sel_rows = sorted((experiment.selection_summary_row(r) for r in completed_results), key=experiment._accuracy_sort_key)
+    rank_rows = experiment.ranking_correlation_rows(completed_results)
     export_rows(output / 'metrics/task_status', statuses)
     export_rows(output / 'metrics/accuracy_results', rows)
     writable(output / 'metrics/accuracy_results.md').write_text(
-        experiment.format_accuracy_markdown(rows, complete=False, planned_total=len(plan)),
+        experiment.format_accuracy_markdown(
+            rows, complete=False, planned_total=len(plan),
+            selection_rows=sel_rows, ranking_rows=rank_rows or None,
+        ),
         encoding='utf-8',
     )
+    export_rows(output / 'metrics/selection_summary', sel_rows)
+    writable(output / 'metrics/selection_summary.md').write_text(
+        experiment.format_selection_summary_markdown(
+            sel_rows, rank_rows or None, complete=False, planned_total=len(plan),
+        ),
+        encoding='utf-8',
+    )
+    if rank_rows:
+        export_rows(output / 'metrics/selection_ranking_correlation', rank_rows)
+        writable(output / 'metrics/selection_ranking_correlation.md').write_text(
+            experiment.format_ranking_correlation_markdown(rank_rows, complete=False),
+            encoding='utf-8',
+        )
     export_rows(output / 'metrics/results', metric_rows)
     by_seed = defaultdict(list)
     for row in rows:

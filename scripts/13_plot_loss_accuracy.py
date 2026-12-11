@@ -24,14 +24,16 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'configs/visualization/13
 GROUP_KEYS = ('dataset', 'model', 'learning_rate', 'tau', 'n', 'selection_key', 'selection_criterion')
 SELECTION_LABELS = {
     'low_entropy': 'low entropy',
-    'high_entropy': 'high entropy',
     'low_energy': 'low energy',
+    'high_delta_energy': 'high delta energy',
+    'high_entropy': 'high entropy',
     'high_energy': 'high energy',
 }
 SHORT_SELECTION_LABELS = {
     'low_entropy': 'low H',
-    'high_entropy': 'high H',
     'low_energy': 'low E',
+    'high_delta_energy': 'high ΔE',
+    'high_entropy': 'high H',
     'high_energy': 'high E',
 }
 LOSS_LABELS = {
@@ -81,7 +83,7 @@ DEFAULTS = {"publication": {**PUBLICATION_DEFAULTS, "best_star": True},
     'combined': {'enabled': True, 'modes': ['loss', 'selection_criterion'], 'group_by': None,
                  'figsize': [14.4, 6.6], 'group_width': .80,
                  'bar_gap': .86, 'sublabel_fontsize': 8.8,
-                 'colors': ['#4C79A2', '#971B49', '#9BBEC0', '#BE8747'],
+                 'colors': ['#4C79A2', '#971B49', '#004E51', '#9BBEC0', '#BE8747'],
                  'value_labels': True, 'value_fontsize': 8.8, 'legend_ncol': 5},
     'errorbar': {'enabled': True, 'color': '#283236', 'linewidth': 1.1, 'capsize': 4.},
     'axis': {'fontsize': 11, 'x_tick_rotation': 0, 'grid_alpha': .22, 'ylim': None},
@@ -109,6 +111,12 @@ def load_config(path):
         raise ValueError('bars.color_mode must be highlight_max or palette')
     if not all(config['bars'][k] for k in ('highlight_color', 'base_face_color', 'base_edge_color')):
         raise ValueError('bars highlight/base colors must be non-empty color strings')
+    ylim = config['axis']['ylim']
+    if ylim is not None:
+        if (not isinstance(ylim, list) or len(ylim) != 2
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in ylim)
+                or ylim[0] >= ylim[1]):
+            raise ValueError('axis.ylim must be null or a [min, max] list of finite numbers with min < max')
     combined = config['combined']
     if combined['group_by'] is not None:
         if combined['group_by'] not in ('loss', 'selection_criterion'):
@@ -172,6 +180,17 @@ def _method_label(loss_name, lambda_weight, multiline=True, compact=False):
         return base_label
     weight = float(lambda_weight)
     return f'{base_label}\nλ={weight:g}' if multiline else f'{base_label} (λ={weight:g})'
+
+
+def _effective_ylim(configured_ylim, low, high, default_mult=1.25):
+    if not configured_ylim:
+        return [0.0, max(high * default_mult, 1.0)]
+    y_min, y_max = float(configured_ylim[0]), float(configured_ylim[1])
+    if low < y_min:
+        y_min = max(0.0, math.floor(low / 5.0) * 5.0)
+    if high + 2.2 > y_max:
+        y_max = math.ceil((high + 4.0) / 5.0) * 5.0
+    return [y_min, y_max]
 
 
 def _bar_colors(config, is_best, fallback_color):
@@ -252,8 +271,11 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
         highlight_mode = config['bars']['color_mode'] == 'highlight_max'
         total_slots = len(methods) * len(criteria)
         max_sub_chars = max(
-            (len(line) for name, weight in methods
-             for line in _method_label(name, weight, multiline=True, compact=True).splitlines()),
+            [
+                *(len(line) for name, weight in methods
+                  for line in _method_label(name, weight, multiline=True, compact=True).splitlines()),
+                *(len(SHORT_SELECTION_LABELS[c]) for c in criteria),
+            ],
             default=1,
         )
         sub_scale = float(combined_cfg['sublabel_fontsize']) / 8.8
@@ -357,12 +379,17 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
                 paired_legend = sorted(zip(handles, labels), key=lambda pair: order.get(pair[1], 2))
                 handles, labels = [h for h, _ in paired_legend], [l for _, l in paired_legend]
             if handles:
+                expected_items = len(handles) + (1 if config.get('publication', {}).get('best_star') else 0)
                 axis.legend(handles, labels, loc='upper right' if highlight_mode else 'upper center',
-                            ncol=min(len(handles), int(combined_cfg['legend_ncol'])),
+                            ncol=min(expected_items, int(combined_cfg['legend_ncol'])),
                             frameon=False, fontsize=max(9.5, config['axis']['fontsize'] - 0.5))
             high = max([baseline] + plotted_tops)
-            axis.set_ylim(config['axis']['ylim'] or [0, max(high * 1.25, 1)])
-            axis.set_xlim(-0.55, n_groups - 0.45)
+            low = min([baseline] + [float(r['accuracy_percent']) for r in group])
+            axis.set_ylim(_effective_ylim(config['axis']['ylim'], low, high, default_mult=1.25))
+            left_bar_edge = -0.5 * group_width + 0.5 * (slot - bar_width)
+            right_bar_edge = (n_groups - 1) + 0.5 * group_width - 0.5 * (slot - bar_width)
+            edge_pad = min(0.16, 0.45 * bar_width)
+            axis.set_xlim(left_bar_edge - edge_pad, right_bar_edge + edge_pad)
             if highlight_mode:
                 axis.set_xticks(bar_ticks, bar_tick_labels, rotation=config['axis']['x_tick_rotation'],
                                 fontsize=combined_cfg['sublabel_fontsize'])
@@ -393,8 +420,8 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
                 spine.set_linewidth(config['spines']['linewidth'])
                 spine.set_color('#283236')
             has_multiline_group = any('\n' in g_label for g_label in x_labels)
-            left_margin = max(0.025, 0.88 / shared_width)
-            right_margin = 1.0 - max(0.012, 0.18 / shared_width)
+            left_margin = min(0.10, 0.62 / shared_width)
+            right_margin = 1.0 - min(0.03, 0.12 / shared_width)
             bottom_margin = (0.205 if has_multiline_group else 0.175) if highlight_mode else (0.165 if has_multiline_group else 0.13)
             fig.subplots_adjust(left=left_margin, right=right_margin,
                                 bottom=bottom_margin, top=0.885)
@@ -486,9 +513,11 @@ def generate_plots(config_path, data_path=None, output_dir=None):
             paired_legend = sorted(zip(handles, labels), key=lambda pair: order.get(pair[1], 2))
             handles, labels = [h for h, _ in paired_legend], [l for _, l in paired_legend]
         if handles:
-            axis.legend(handles, labels, loc='upper right', ncol=len(handles), frameon=False)
+            expected_items = len(handles) + (1 if config.get('publication', {}).get('best_star') else 0)
+            axis.legend(handles, labels, loc='upper right', ncol=expected_items, frameon=False)
         high = max([baseline] + [v + (e or 0) for v, e in zip(values, errors)])
-        axis.set_ylim(config['axis']['ylim'] or [0, max(high * 1.23, 1)])
+        low = min([baseline] + values)
+        axis.set_ylim(_effective_ylim(config['axis']['ylim'], low, high, default_mult=1.23))
         axis.set_xlim(-0.6, len(group) - 0.4)
         axis.set_xticks(range(len(group)), tick_labels, rotation=config['axis']['x_tick_rotation'])
         axis.tick_params(labelsize=config['axis']['fontsize'])

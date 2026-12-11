@@ -86,7 +86,7 @@ learning_rates: [0.003]
 devices: [cuda:0, cuda:1]
 ```
 
-任务按 **`dataset × seed × n × model × learning_rate`** 切分（`metrics` 列表不增加任务数）。每个任务在独立子进程中初始化模型、优化器、AMP scaler 与随机状态，完整执行一次 TPT。空闲设备从共享队列动态领取任务，不同 seed、$n$ 与模型可并行，每张卡同一时间只运行一个任务。本脚本与实验 13/14 共用基于物理 GPU UUID 的跨进程文件锁（`/tmp/delta_energy_gpu_locks_<uid>/`），兼容 `CUDA_VISIBLE_DEVICES` 映射，防止多个入口同时争用同一物理 GPU。
+任务按 **`dataset × seed × n × model × learning_rate`** 切分（`metrics` 列表不增加任务数）。由于参数 $n$ 仅作用于更新前后的原图指标切片而不影响一步 TPT 适应，配置多个 $n$（如 `[1, 3, 5]`）时同一 `(dataset, seed, model, learning_rate)` 会在**单次 GPU 遍历内同时写出全部 `n_<n>/` 任务目录**，无需重复跑多遍模型。空闲设备槽位从共享队列动态领取任务（默认 `workers_per_gpu: 1`，大显存卡可通过 `--workers-per-gpu 2` 单卡并发多槽位；支持 `--subset-ratio 0.2` 分层快筛与 `--gpu-augment` 可选 GPU 增强）。本脚本与实验 13/14 共用基于物理 GPU UUID 的多槽位文件锁（`/tmp/delta_energy_gpu_locks_<uid>/`），兼容 `CUDA_VISIBLE_DEVICES` 映射。
 
 参数校验在创建目录前执行：`n` 不得重复且不超过候选类别数（含 `imagenet-a` / `imagenet-r` 时上限为 200，否则为 1000；兼容旧标量写法 `n: 3`）；重复的模型、seed、指标或设备别名均直接拒绝。任一任务失败后停止派发新任务，等待已启动子进程退出，保留已完成任务结果并在运行及失败任务目录写入 `metadata/FAILED.json`。
 

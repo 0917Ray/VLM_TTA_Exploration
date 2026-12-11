@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from runtime_optimizations import configure_cpu_threads
 from task_outputs import atomic_output, atomic_text
+
+configure_cpu_threads(2)
 
 
 import argparse

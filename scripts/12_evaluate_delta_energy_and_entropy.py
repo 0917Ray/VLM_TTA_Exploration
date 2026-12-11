@@ -4,11 +4,24 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from runtime_optimizations import (
+    GPUViewAugmenter,
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    dataloader_worker_init,
+    expand_device_slots,
+    stratified_subset_indices,
+    unpack_views_batch,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
+
+configure_cpu_threads(2)
 
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
@@ -39,11 +52,11 @@ DEFAULTS = {
     'class_names': 'configs/evaluation/imagenet_classes_tpt.json', 'model_root': 'models',
     'output_root': 'runs/12_delta_energy_and_entropy', 'idea': None, 'run_name': None,
     'datasets': ['imagenet-a'], 'models': ['ViT-B/16'],
-    'devices': ['cuda:0'], 'seeds': [123], 'learning_rates': [0.003],
+    'devices': ['cuda:0'], 'workers_per_gpu': 1, 'seeds': [123], 'learning_rates': [0.003],
     'metrics': ['energy', 'entropy'],
-    'views': 64, 'selection_fraction': 0.1, 'weight_decay': 0.01,
+    'views': 64, 'gpu_augment': False, 'selection_fraction': 0.1, 'weight_decay': 0.01,
     'prompt_init': 'a photo of a', 'resolution': 224, 'num_workers': 2,
-    'print_frequency': 100, 'limit': None, 'tau': 1.0, 'n': [1],
+    'print_frequency': 100, 'limit': None, 'subset_ratio': None, 'tau': 1.0, 'n': [1],
     'plot': {'enabled': True, 'config': 'configs/visualization/12_delta_energy_and_entropy.yaml'},
 }
 DEFINITION = {
@@ -191,14 +204,14 @@ def parse_args(argv=None, *, defaults=None, config_name='configs/evaluation/12_d
     parser = argparse.ArgumentParser(description=description or __doc__)
     parser.add_argument('--config', type=Path, default=ROOT / config_name)
     for key in defaults:
-        if key == 'plot':
-            parser.add_argument('--plot', action=argparse.BooleanOptionalAction, default=None)
+        if key in ('plot', 'gpu_augment'):
+            parser.add_argument('--' + key.replace('_', '-'), action=argparse.BooleanOptionalAction, default=None)
         elif key in list_types:
             parser.add_argument('--' + key.replace('_', '-'), nargs='+',
                                 type=list_types[key])
         else:
-            kind = int if key in ('n', 'views', 'resolution', 'num_workers', 'print_frequency', 'limit') else (
-                float if key in ('tau', 'selection_fraction', 'weight_decay') else str)
+            kind = int if key in ('n', 'views', 'resolution', 'num_workers', 'print_frequency', 'limit', 'workers_per_gpu') else (
+                float if key in ('tau', 'selection_fraction', 'weight_decay', 'subset_ratio') else str)
             parser.add_argument('--' + key.replace('_', '-'), type=kind)
     cli = vars(parser.parse_args(argv))
     source = shared.resolve_project_path(cli.pop('config'))
@@ -206,7 +219,10 @@ def parse_args(argv=None, *, defaults=None, config_name='configs/evaluation/12_d
     if not isinstance(config, dict) or set(config) - set(defaults):
         parser.error('Config must be a mapping containing only supported keys')
     plot_override = cli.pop('plot')
+    gpu_aug_override = cli.pop('gpu_augment', None)
     values = {**defaults, **config, **{k: v for k, v in cli.items() if v is not None}}
+    if gpu_aug_override is not None:
+        values['gpu_augment'] = gpu_aug_override
     if type(values['n']) is int:  # Existing single-n configs remain valid.
         values['n'] = [values['n']]
     for key in list_types:
@@ -228,6 +244,10 @@ def parse_args(argv=None, *, defaults=None, config_name='configs/evaluation/12_d
             continue
         if type(x) is not int or x < (0 if key == 'num_workers' else 1):
             parser.error(f'Invalid {key}')
+    values['workers_per_gpu'] = validate_workers_per_gpu(values.get('workers_per_gpu', 1), error_fn=parser.error)
+    if type(values.get('gpu_augment', False)) is not bool:
+        parser.error('gpu_augment must be boolean')
+    values['subset_ratio'] = validate_subset_and_limit(values.get('subset_ratio'), values['limit'], error_fn=parser.error)
     max_n = 200 if any(d in ('imagenet-a', 'imagenet-r') for d in values['datasets']) else 1000
     if any(type(n) is not int or not 1 <= n <= max_n for n in values['n']):
         parser.error(f'n must contain positive integers no greater than {max_n}')
@@ -275,6 +295,7 @@ def parse_args(argv=None, *, defaults=None, config_name='configs/evaluation/12_d
     values['plot'] = plot
     for key in ('idea', 'run_name'):
         values[key] = shared.safe_component(values[key], key)
+    values['idea'] = apply_subset_idea_guard(values['idea'], values['subset_ratio'])
     parent = values['output_root']
     if values['idea']:
         parent /= 'idea_' + values['idea']
@@ -310,86 +331,149 @@ def write_summaries(run_root, rows, seeds, *, complete, averager=None):
 
 
 @contextmanager
-def gpu_lease(device, stop):
-    """Coordinate Energy/Entropy invocations, including old Energy workers, by GPU UUID."""
+def gpu_lease(device, stop, workers_per_gpu: int = 1):
+    """Coordinate Energy/Entropy invocations by GPU UUID across up to workers_per_gpu slots."""
     if not device.startswith('cuda'):
         yield True
         return
     gpu_uuid = str(torch.cuda.get_device_properties(torch.device(device)).uuid)
     directory = Path(tempfile.gettempdir()) / f'delta_energy_gpu_locks_{os.getuid()}'
     directory.mkdir(exist_ok=True)
-    filename = hashlib.sha256(gpu_uuid.encode()).hexdigest() + '.lock'
-    with (writable(directory / filename)).open('a+') as lock:
+    digest = hashlib.sha256(gpu_uuid.encode()).hexdigest()
+    slot_count = max(1, int(workers_per_gpu))
+    slot_paths = [
+        directory / (f'{digest}.lock' if slot == 0 else f'{digest}_slot_{slot}.lock')
+        for slot in range(slot_count)
+    ]
+    with ExitStack() as stack:
+        handles = [stack.enter_context((writable(path)).open('a+')) for path in slot_paths]
         waiting = False
-        acquired = False
+        acquired_handle = None
         while not stop.is_set():
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+            for handle in handles:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired_handle = handle
+                    break
+                except BlockingIOError:
+                    continue
+            if acquired_handle is not None:
                 break
-            except BlockingIOError:
-                if not waiting:
-                    print(f'[INFO] {device}: waiting for another Energy/Entropy task to release GPU', flush=True)
-                    waiting = True
-                stop.wait(0.25)
+            if not waiting:
+                print(f'[INFO] {device}: waiting for another Energy/Entropy task to release GPU', flush=True)
+                waiting = True
+            stop.wait(0.25)
         try:
-            yield acquired
+            yield acquired_handle is not None
         finally:
-            if acquired:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+            if acquired_handle is not None:
+                fcntl.flock(acquired_handle, fcntl.LOCK_UN)
 
 
-def run_tasks(args, specs, *, task_runner=None, entrypoint=None, summary_writer=None, result_writer=None):
-    """One queue consumer per device; different seeds and n values may overlap."""
+def group_specs_for_execution(args, specs, *, task_runner=None, entrypoint=None, result_writer=None, coalesce_key_fn=None):
+    """Build GPU execution groups; coalesce multi-n siblings only when GPU adaptation is invariant to n."""
+    if coalesce_key_fn is not None and len(getattr(args, 'n', [])) > 1:
+        grouped_specs: dict[tuple, list[dict]] = {}
+        for idx, spec in enumerate(specs):
+            c_key = coalesce_key_fn(spec)
+            if c_key is None:
+                grouped_specs[('__single__', idx)] = [spec]
+            else:
+                grouped_specs.setdefault(('__coalesced__', c_key), []).append(spec)
+        return list(grouped_specs.values())
+    coalesce_n = (task_runner is None and entrypoint is None and result_writer is None and len(getattr(args, 'n', [])) > 1)
+    if coalesce_n:
+        grouped_specs = {}
+        for spec in specs:
+            g_key = (spec['dataset'], spec['seed'], spec['model'], spec['learning_rate'])
+            grouped_specs.setdefault(g_key, []).append(spec)
+        return list(grouped_specs.values())
+    return [[spec] for spec in specs]
+
+
+def run_tasks(args, specs, *, task_runner=None, entrypoint=None, summary_writer=None, result_writer=None, coalesce_key_fn=None):
+    """Queue consumers per device slot; pure Experiment 12 and n-invariant Experiment 13 objectives coalesce multi-n siblings into 1 GPU pass."""
     runner = task_runner or progress.run_task_process
     summary_writer = summary_writer or write_summaries
-    queue = Queue()
-    for spec in specs:
-        queue.put(spec)
+    wpg = getattr(args, 'workers_per_gpu', 1)
+    slot_devices = expand_device_slots(args.devices, wpg)
+    work_groups = group_specs_for_execution(
+        args, specs, task_runner=task_runner, entrypoint=entrypoint,
+        result_writer=result_writer, coalesce_key_fn=coalesce_key_fn,
+    )
+
+    queue: Queue = Queue()
+    for group in work_groups:
+        queue.put(group)
     stop, summary_lock = Event(), Lock()
     completed_rows, results = [], []
 
     def consume(device, position):
         while not stop.is_set() and not queue.empty():
-            with gpu_lease(device, stop) as acquired:
+            with gpu_lease(device, stop, workers_per_gpu=wpg) as acquired:
                 if not acquired or stop.is_set():
                     return
                 try:
-                    spec = queue.get_nowait()
+                    group = queue.get_nowait()
                 except Empty:
                     return
-                root = Path(spec['task_root'])
-                root.mkdir(parents=True, exist_ok=False)
-                spec.update(device=device, runtime_device='cuda:0' if device.startswith('cuda') else 'cpu')
-                shared.atomic_write_json(artifact_path(root / 'task_config.json'), spec)
+                primary = group[0]
+                primary_root = Path(primary['task_root'])
+                runtime_dev = 'cuda:0' if device.startswith('cuda') else 'cpu'
+                prepared_siblings = []
+                for idx, item in enumerate(group):
+                    item_root = Path(item['task_root'])
+                    item_root.mkdir(parents=True, exist_ok=False)
+                    item.update(device=device, runtime_device=runtime_dev)
+                    if idx > 0:
+                        shared.atomic_write_json(artifact_path(item_root / 'task_config.json'), item)
+                        prepared_siblings.append(item)
+                if prepared_siblings:
+                    primary_payload = {**primary, 'sibling_specs': prepared_siblings}
+                else:
+                    primary_payload = primary
+                shared.atomic_write_json(artifact_path(primary_root / 'task_config.json'), primary_payload)
                 extra_info = []
-                if 'selection_key' in spec:
-                    extra_info.append(f"{spec['selection_key']}(k={spec['selection_count']})")
-                if 'selection_criterion' in spec:
-                    extra_info.append(f"selection={spec['selection_criterion']}")
-                if 'loss_function' in spec:
-                    extra_info.append(f"{spec['loss_function']} lambda={spec['lambda_weight']}")
-                print(f"[INFO] {device}: {spec['dataset']} seed={spec['seed']} n={spec['n']} {spec['model']} LR={spec['learning_rate']:g}"
+                if 'selection_key' in primary:
+                    extra_info.append(f"{primary['selection_key']}(k={primary['selection_count']})")
+                if 'selection_criterion' in primary:
+                    extra_info.append(f"selection={primary['selection_criterion']}")
+                if 'loss_function' in primary:
+                    extra_info.append(f"{primary['loss_function']} lambda={primary['lambda_weight']}")
+                n_label = (
+                    ','.join(str(item['n']) for item in group)
+                    if len(group) > 1 else str(primary['n'])
+                )
+                print(f"[INFO] {device}: {primary['dataset']} seed={primary['seed']} n={n_label} {primary['model']} LR={primary['learning_rate']:g}"
                       + ((' | ' + ' | '.join(extra_info)) if extra_info else ''), flush=True)
                 try:
-                    runner(artifact_path(root / 'task_config.json'), device, position,
+                    runner(artifact_path(primary_root / 'task_config.json'), device, position,
                            entrypoint=Path(entrypoint or __file__).resolve())
-                    result = json.loads((artifact_path(root / 'COMPLETED.json')).read_text())
-                    rows = json.loads((artifact_path(root / 'results.json')).read_text())
+                    group_results = []
+                    group_rows = []
+                    for item in group:
+                        item_root = Path(item['task_root'])
+                        group_results.append(json.loads((artifact_path(item_root / 'COMPLETED.json')).read_text()))
+                        group_rows.extend(json.loads((artifact_path(item_root / 'results.json')).read_text()))
                     with summary_lock:
-                        results.append(result)
-                        completed_rows.extend(rows)
+                        results.extend(group_results)
+                        completed_rows.extend(group_rows)
                         summary_writer(args.output_root, completed_rows, args.seeds, complete=False)
                         if result_writer is not None:
                             result_writer(args.output_root, results, args.seeds, complete=False)
                         shared.atomic_write_json(artifact_path(args.output_root / 'task_results.json'), results)
                 except Exception as error:
                     stop.set()
-                    shared.atomic_write_json(artifact_path(root / 'FAILED.json'), {'error': str(error), 'worker_log': str(artifact_path(root / 'worker.log'))})
+                    for item in group:
+                        item_root = Path(item['task_root'])
+                        shared.atomic_write_json(
+                            artifact_path(item_root / 'FAILED.json'),
+                            {'error': str(error), 'worker_log': str(artifact_path(primary_root / 'worker.log'))},
+                        )
                     raise
 
-    with ThreadPoolExecutor(max_workers=len(args.devices)) as executor:
-        futures = [executor.submit(consume, device, position) for position, device in enumerate(args.devices)]
+    with ThreadPoolExecutor(max_workers=len(slot_devices)) as executor:
+        futures = [executor.submit(consume, device, position) for position, device in enumerate(slot_devices)]
         for future in as_completed(futures):
             try:
                 future.result()
@@ -420,39 +504,69 @@ def run_tasks(args, specs, *, task_runner=None, entrypoint=None, summary_writer=
 
 
 def evaluate_task(spec, *, adaptation=None, identity_fields=(), result_writer=None):
+    configure_cpu_threads(2)
     args = argparse.Namespace(**spec['args'])
     device = torch.device(spec['runtime_device'])
     if device.type == 'cuda':
         torch.cuda.set_device(device)
     shared.set_seed(spec['seed'])
     import clip
-    root = Path(spec['task_root'])
-    full = shared.IdentifiedVariantDataset(Path(args.data_root) / spec['dataset'], spec['dataset'],
-        shared.load_class_index(Path(args.class_index)), shared.TPTTransform(args.resolution, args.views, True))
+    all_specs = [spec, *spec.get('sibling_specs', [])]
+    use_gpu_augment = bool(getattr(args, 'gpu_augment', False) and args.views > 1)
+    transform = shared.TPTTransform(args.resolution, args.views, True, gpu_augment=use_gpu_augment)
+    gpu_augmenter = GPUViewAugmenter(args.resolution, args.views) if use_gpu_augment else None
+    full = shared.IdentifiedVariantDataset(
+        Path(args.data_root) / spec['dataset'],
+        spec['dataset'],
+        shared.load_class_index(Path(args.class_index)),
+        transform,
+    )
     candidates = shared.candidate_class_indices(full, spec['dataset'])
     names = shared.load_class_names(Path(args.class_names))
-    dataset = full if args.limit is None else Subset(full, range(min(args.limit, len(full))))
+    subset_ratio = getattr(args, 'subset_ratio', None)
+    if args.limit is not None:
+        dataset = Subset(full, range(min(args.limit, len(full))))
+    elif subset_ratio is not None and subset_ratio < 1.0 and hasattr(full, 'samples'):
+        sub_indices = stratified_subset_indices(full.samples, subset_ratio, spec['seed'])
+        dataset = Subset(full, sub_indices) if sub_indices is not None else full
+    else:
+        dataset = full
     model = shared.TPTClassifier(clip, Path(args.model_root) / shared.MODEL_FILES[spec['model']],
                                 [names[i] for i in candidates], args.prompt_init, device).to(device).eval()
     if int(model.image_encoder.input_resolution) != args.resolution:
         raise ValueError('resolution does not match model')
-    kwargs = dict(batch_size=1, shuffle=False, num_workers=args.num_workers,
-                  pin_memory=device.type == 'cuda', generator=torch.Generator().manual_seed(spec['seed']))
+    kwargs = dict(
+        batch_size=1,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=device.type == 'cuda',
+        persistent_workers=bool(args.num_workers),
+        worker_init_fn=dataloader_worker_init if args.num_workers else None,
+        generator=torch.Generator().manual_seed(spec['seed']),
+    )
     if args.num_workers:
         kwargs['multiprocessing_context'] = 'spawn'
     loader = DataLoader(dataset, **kwargs)
     scaler = shared.make_scaler(device)
-    records = []
+    records_by_spec: list[list[dict]] = [[] for _ in all_specs]
     zero_shot_hits = 0
     tpt_hits = 0
     started = time.perf_counter()
     progress.report_progress(0, len(dataset), started, 'computing')
-    with (writable(artifact_path(root / 'sample_metrics.jsonl'))).open('w', encoding='utf-8', buffering=1) as stream:
+    with ExitStack() as stream_stack:
+        streams = [
+            stream_stack.enter_context(
+                (writable(artifact_path(Path(item['task_root']) / 'sample_metrics.jsonl'))).open('w', encoding='utf-8', buffering=1)
+            )
+            for item in all_specs
+        ]
         for index, (view_list, labels, sample_ids) in enumerate(loader):
-            views = torch.cat(view_list).to(device)
+            views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
             with torch.no_grad():
                 model.reset()
             with torch.no_grad(), shared.autocast_context(device):
+                if hasattr(model, 'precompute_episode'):
+                    model.precompute_episode(views)
                 before = model(views[:1]).float()[0]
             if adaptation is None:
                 _, selected, optimizer_entropy, _, retries = shared.tune_one_step(
@@ -467,21 +581,30 @@ def evaluate_task(spec, *, adaptation=None, identity_fields=(), result_writer=No
             zero_correct, tpt_correct = (zero_pred == label), (tpt_pred == label)
             zero_shot_hits += int(zero_correct)
             tpt_hits += int(tpt_correct)
-            record = {'sample_index': index, 'sample_id': sample_ids[0],
-                      'model': spec['model'], 'dataset': spec['dataset'], 'seed': spec['seed'],
-                      'learning_rate': spec['learning_rate'], 'tau': args.tau, 'n': args.n,
-                      **{key: spec[key] for key in identity_fields},
-                      'evaluation_view': 'original',
-                      'true_label': label, 'zero_shot_prediction': zero_pred, 'tpt_prediction': tpt_pred,
-                      'zero_shot_correct': zero_correct, 'tpt_correct': tpt_correct,
-                      'accuracy_transition': shared.accuracy_transition(zero_correct, tpt_correct),
-                      'metrics': args.metrics,
-                      'zero_shot': compute_metrics(before, args.metrics, args.tau, args.n),
-                      'tpt': compute_metrics(after, args.metrics, args.tau, args.n),
-                      'selected_view_indices': selected.cpu().tolist(),
-                      **diagnostics}
-            records.append(record)
-            stream.write(json.dumps(record, allow_nan=False) + '\n')
+            selected_list = selected.cpu().tolist()
+            transition = shared.accuracy_transition(zero_correct, tpt_correct)
+            per_n_diag = diagnostics.get('_per_n_diagnostics', {})
+            base_diag = {k: v for k, v in diagnostics.items() if k != '_per_n_diagnostics'}
+            for spec_idx, item in enumerate(all_specs):
+                item_n = int(item['args']['n'])
+                item_diag = {**base_diag, **per_n_diag.get(item_n, {}), **per_n_diag.get(str(item_n), {})}
+                record = {
+                    'sample_index': index, 'sample_id': sample_ids[0],
+                    'model': item['model'], 'dataset': item['dataset'], 'seed': item['seed'],
+                    'learning_rate': item['learning_rate'], 'tau': args.tau, 'n': item_n,
+                    **{key: item[key] for key in identity_fields},
+                    'evaluation_view': 'original',
+                    'true_label': label, 'zero_shot_prediction': zero_pred, 'tpt_prediction': tpt_pred,
+                    'zero_shot_correct': zero_correct, 'tpt_correct': tpt_correct,
+                    'accuracy_transition': transition,
+                    'metrics': args.metrics,
+                    'zero_shot': compute_metrics(before, args.metrics, args.tau, item_n),
+                    'tpt': compute_metrics(after, args.metrics, args.tau, item_n),
+                    'selected_view_indices': selected_list,
+                    **item_diag,
+                }
+                records_by_spec[spec_idx].append(record)
+                streams[spec_idx].write(json.dumps(record, allow_nan=False) + '\n')
             done = index + 1
             progress.report_progress(
                 done, len(dataset), started,
@@ -489,44 +612,58 @@ def evaluate_task(spec, *, adaptation=None, identity_fields=(), result_writer=No
                 top1=100.0 * tpt_hits / done,
                 zero_shot_top1=100.0 * zero_shot_hits / done,
             )
-    if not records:
+
+    if not records_by_spec[0]:
         raise ValueError('No samples processed')
-    shared.atomic_write_json(artifact_path(root / 'sample_metrics.json'), records)
-    flat = [{**{k: v for k, v in r.items() if k not in ('zero_shot', 'tpt')},
-             **{f'{stage}_{k}': v for stage in ('zero_shot', 'tpt') for k, v in r[stage].items()}}
-            for r in records]
-    shared.write_csv(artifact_path(root / 'sample_metrics.csv'), flat)
-    identity = {k: spec[k] for k in ('model', 'dataset', 'seed', 'learning_rate')}
-    identity.update(tau=args.tau, n=args.n)
-    identity.update({key: spec[key] for key in identity_fields})
-    rows = [{**identity, **row} for row in summarize(records, args.metrics)]
-    write_tables(root, 'results', rows)
-    result = {**identity, 'metrics': args.metrics, 'samples': len(records), 'task_root': str(root), 'device': spec['device'],
-              'candidate_class_indices': candidates, 'logit_scale': float(model.logit_scale.exp()),
-              'zero_shot_top1': statistics.mean(r['zero_shot_correct'] for r in records),
-              'tpt_top1': statistics.mean(r['tpt_correct'] for r in records),
-              'elapsed_minutes': (time.perf_counter() - started) / 60}
-    if result_writer is not None:
-        result_writer(root, records, result)
-    # Accuracy and task identity are computation outputs too. Persist them
-    # before drawing, so a plot failure can be retried without loading CLIP.
-    shared.atomic_write_json(artifact_path(root / 'task_result.json'), result)
+    elapsed_minutes = (time.perf_counter() - started) / 60
+    logit_scale_val = float(model.logit_scale.exp())
     from task_outputs import complete_task_outputs
-    def plot():
-        extra_title = []
-        if 'selection_key' in spec:
-            extra_title.append(spec['selection_key'])
-        if 'selection_criterion' in spec:
-            extra_title.append(f"selection={spec['selection_criterion']}")
-        if 'loss_function' in spec:
-            extra_title.append(f"{spec['loss_function']} | lambda={spec['lambda_weight']}")
-        plots.make_bundle(artifact_path(root / 'results.csv'), Path(args.plot['config']), root / 'plots',
-                          f"{spec['dataset']} | {spec['model']} | seed {spec['seed']} | LR {spec['learning_rate']:g} | τ={args.tau:g}, n={args.n}"
-                          + (('\n' + ' | '.join(extra_title)) if extra_title else ''))
-    complete_task_outputs(root, plot if args.plot['enabled'] else None)
-    # Existing schedulers/rebuilders read the full task result from this marker.
-    shared.atomic_write_json(artifact_path(root / 'COMPLETED.json'), result)
-    return result
+    finalized_results = []
+    for item, records in zip(all_specs, records_by_spec):
+        item_root = Path(item['task_root'])
+        item_n = int(item['args']['n'])
+        shared.atomic_write_json(artifact_path(item_root / 'sample_metrics.json'), records)
+        flat = [{**{k: v for k, v in r.items() if k not in ('zero_shot', 'tpt')},
+                 **{f'{stage}_{k}': v for stage in ('zero_shot', 'tpt') for k, v in r[stage].items()}}
+                for r in records]
+        shared.write_csv(artifact_path(item_root / 'sample_metrics.csv'), flat)
+        identity = {k: item[k] for k in ('model', 'dataset', 'seed', 'learning_rate')}
+        identity.update(tau=args.tau, n=item_n)
+        identity.update({key: item[key] for key in identity_fields})
+        rows = [{**identity, **row} for row in summarize(records, args.metrics)]
+        write_tables(item_root, 'results', rows)
+        res = {
+            **identity, 'metrics': args.metrics, 'samples': len(records),
+            'task_root': str(item_root), 'device': item['device'],
+            'candidate_class_indices': candidates, 'logit_scale': logit_scale_val,
+            'zero_shot_top1': statistics.mean(r['zero_shot_correct'] for r in records),
+            'tpt_top1': statistics.mean(r['tpt_correct'] for r in records),
+            'elapsed_minutes': elapsed_minutes,
+        }
+        if result_writer is not None:
+            result_writer(item_root, records, res)
+        shared.atomic_write_json(artifact_path(item_root / 'task_result.json'), res)
+
+        def make_plot_fn(cur_item=item, cur_root=item_root, cur_n=item_n):
+            def _plot():
+                extra_title = []
+                if 'selection_key' in cur_item:
+                    extra_title.append(cur_item['selection_key'])
+                if 'selection_criterion' in cur_item:
+                    extra_title.append(f"selection={cur_item['selection_criterion']}")
+                if 'loss_function' in cur_item:
+                    extra_title.append(f"{cur_item['loss_function']} | lambda={cur_item['lambda_weight']}")
+                plots.make_bundle(
+                    artifact_path(cur_root / 'results.csv'), Path(args.plot['config']), cur_root / 'plots',
+                    f"{cur_item['dataset']} | {cur_item['model']} | seed {cur_item['seed']} | LR {cur_item['learning_rate']:g} | τ={args.tau:g}, n={cur_n}"
+                    + (('\n' + ' | '.join(extra_title)) if extra_title else ''),
+                )
+            return _plot
+
+        complete_task_outputs(item_root, make_plot_fn() if args.plot['enabled'] else None)
+        shared.atomic_write_json(artifact_path(item_root / 'COMPLETED.json'), res)
+        finalized_results.append(res)
+    return finalized_results[0]
 
 
 def main(argv=None):

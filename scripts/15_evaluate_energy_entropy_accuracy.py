@@ -706,6 +706,7 @@ def evaluate_task(spec: dict) -> dict:
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=(device.type == 'cuda'),
+        persistent_workers=(args.num_workers > 0),
         worker_init_fn=seed_worker,
         generator=torch.Generator().manual_seed(spec['seed']),
     )

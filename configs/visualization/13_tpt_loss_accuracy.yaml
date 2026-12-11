@@ -37,6 +37,7 @@ combined:
   colors:                              # 仅 color_mode: palette 时按筛选凭据顺序使用
     - '#4C79A2'
     - '#971B49'
+    - '#004E51'
     - '#9BBEC0'
     - '#BE8747'
   value_labels: true
@@ -51,7 +52,9 @@ axis:
   fontsize: 11
   x_tick_rotation: 0
   grid_alpha: 0.22
-  ylim: null                           # null 自动从 0 起；可用两项列点指定上下界
+  ylim:                                  # null 自动从 0 起；两项列点指定纵轴上下界 (%)
+    - 30.0
+    - 60.0
 spines:
   linewidth: 2.5
 baseline:

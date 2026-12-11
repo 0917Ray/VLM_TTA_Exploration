@@ -4,7 +4,21 @@ from __future__ import annotations
 
 from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from runtime_optimizations import (
+    GPUViewAugmenter,
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    dataloader_worker_init,
+    expand_device_slots,
+    pil_to_uint8_tensor,
+    stratified_subset_indices,
+    unpack_views_batch,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
 from task_outputs import atomic_output, atomic_text
+
+configure_cpu_threads(2)
 
 
 import argparse
@@ -24,6 +38,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from itertools import product
 from pathlib import Path
+from typing import Sequence
 
 import torch
 import torch.nn as nn
@@ -41,12 +56,12 @@ MODEL_FILES = {"RN50": "RN50.pt", "ViT-B/16": "ViT-B-16.pt"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 CONFIG_KEYS = {
     "data_root", "class_index", "class_names", "model_root", "output_root", "idea",
-    "datasets", "models", "devices", "device", "seeds", "seed", "num_workers", "views",
+    "datasets", "models", "devices", "device", "workers_per_gpu", "seeds", "seed", "num_workers", "views",
     "selection_fraction", "selection_fractions", "selection_counts", "fraction_options",
-    "count_options", "only_origin", "augment",
+    "count_options", "only_origin", "augment", "gpu_augment",
     "top_k", "tta_steps", "tta_step_options", "learning_rate", "learning_rates",
     "weight_decay",
-    "prompt_init", "resolution", "print_frequency", "limit", "log_file", "plot",
+    "prompt_init", "resolution", "print_frequency", "limit", "subset_ratio", "log_file", "plot",
 }
 DEFAULTS = {
     "data_root": "data/raw",
@@ -58,6 +73,7 @@ DEFAULTS = {
     "datasets": list(DATASET_NAMES),
     "models": ["RN50"],
     "devices": ["cuda:0"] if torch.cuda.is_available() else ["cpu"],
+    "workers_per_gpu": 1,
     "seeds": [0],
     "num_workers": min(4, os.cpu_count() or 1),
     "views": 64,
@@ -68,6 +84,7 @@ DEFAULTS = {
     "count_options": None,
     "only_origin": False,
     "augment": True,
+    "gpu_augment": False,
     "top_k": 5,
     "tta_steps": 1,
     "tta_step_options": None,
@@ -78,6 +95,7 @@ DEFAULTS = {
     "resolution": 224,
     "print_frequency": 100,
     "limit": None,
+    "subset_ratio": None,
     "log_file": "run.log",
     "plot": {"enabled": False, "kind": "ablation", "config": None},
 }
@@ -119,12 +137,14 @@ class Result:
     elapsed_minutes: float
     evaluation_view: str = "original"
     selection_mode: str = "count"
+    augmentation_backend: str = "pil_cpu"
+    subset_ratio: float | None = None
 
 
 class TPTTransform:
     """Row 0 is the original CLIP view for evaluation; others are TPT augmentations."""
 
-    def __init__(self, resolution: int, views: int, augment: bool = True):
+    def __init__(self, resolution: int, views: int, augment: bool = True, gpu_augment: bool = False):
         normalize = transforms.Normalize(
             mean=(0.48145466, 0.4578275, 0.40821073),
             std=(0.26862954, 0.26130258, 0.27577711),
@@ -141,11 +161,17 @@ class TPTTransform:
         ])
         self.preprocess = transforms.Compose([transforms.ToTensor(), normalize])
         self.views = views if augment else 1
+        self.gpu_augment = bool(gpu_augment and self.views > 1)
 
-    def __call__(self, image: Image.Image) -> list[torch.Tensor]:
-        output = [self.canonical(image)]
+    def __call__(self, image: Image.Image):
+        canonical = self.canonical(image)
+        if self.gpu_augment:
+            return canonical, pil_to_uint8_tensor(image)
+        if self.views <= 1:
+            return canonical.unsqueeze(0)
+        output = [canonical]
         output.extend(self.preprocess(self.preaugment(image)) for _ in range(self.views - 1))
-        return output
+        return torch.stack(output, dim=0)
 
 
 class VariantDataset(Dataset):
@@ -259,18 +285,119 @@ class TPTClassifier(nn.Module):
         for parameter in self.parameters():
             parameter.requires_grad_(False)
         self.prompt_learner.ctx.requires_grad_(True)
+        self._episode_views: torch.Tensor | None = None
+        self._episode_views_version: int = -1
+        self._episode_exec_mode: tuple[bool, torch.dtype] | None = None
+        self._episode_image_features: torch.Tensor | None = None
+        self._initial_text_cache: dict[tuple[bool, torch.dtype], torch.Tensor] = {}
+
+    def _clear_episode_cache(self) -> None:
+        self._episode_views = None
+        self._episode_views_version = -1
+        self._episode_exec_mode = None
+        self._episode_image_features = None
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        self._clear_episode_cache()
+        self._initial_text_cache.clear()
+        return self
 
     def reset(self):
+        self._clear_episode_cache()
         self.prompt_learner.reset()
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
+    def _current_exec_mode(self, input_dtype: torch.dtype) -> tuple[bool, torch.dtype]:
+        ac = torch.is_autocast_enabled()
+        dt = torch.get_autocast_gpu_dtype() if ac else input_dtype
+        return (ac, dt)
+
+    def encode_images(self, images: torch.Tensor) -> torch.Tensor:
+        exec_mode = self._current_exec_mode(images.dtype)
+        if (
+            self._episode_views is not None
+            and self._episode_image_features is not None
+            and self._episode_exec_mode == exec_mode
+            and images.data_ptr() == self._episode_views.data_ptr()
+            and images._version == self._episode_views_version
+            and images.shape[1:] == self._episode_views.shape[1:]
+            and images.stride() == self._episode_views.stride()
+            and images.shape[0] <= self._episode_image_features.shape[0]
+        ):
+            return self._episode_image_features[:images.shape[0]]
+
         with torch.no_grad():
             image_features = self.image_encoder(images.to(self.clip_dtype))
             image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+
+        if (
+            self._episode_views is None
+            or self._episode_exec_mode != exec_mode
+            or images.data_ptr() != self._episode_views.data_ptr()
+            or images.shape[0] > self._episode_views.shape[0]
+        ):
+            self._episode_views = images
+            self._episode_views_version = images._version
+            self._episode_exec_mode = exec_mode
+            self._episode_image_features = image_features.detach()
+        return image_features
+
+    def precompute_episode(self, views: torch.Tensor) -> torch.Tensor:
+        """Encode and cache all views for the current test episode once."""
+        return self.encode_images(views)
+
+    def encode_text(self) -> torch.Tensor:
+        can_cache_initial = (
+            not torch.is_grad_enabled()
+            and torch.equal(self.prompt_learner.ctx, self.prompt_learner.initial_context)
+        )
+        mode_key = self._current_exec_mode(self.clip_dtype)
+        if can_cache_initial and mode_key in self._initial_text_cache:
+            return self._initial_text_cache[mode_key]
         prompts = self.prompt_learner()
         text_features = self.text_encoder(prompts, self.prompt_learner.tokenized_prompts)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+        if can_cache_initial:
+            self._initial_text_cache[mode_key] = text_features.detach()
+        return text_features
+
+    def _logits_from_image_features(self, image_features: torch.Tensor) -> torch.Tensor:
+        text_features = self.encode_text()
+        if not torch.is_autocast_enabled() and image_features.dtype != text_features.dtype:
+            image_features = image_features.to(text_features.dtype)
         return self.logit_scale.exp() * image_features @ text_features.t()
+
+    def forward_selected(self, views: torch.Tensor, selected_indices: torch.Tensor) -> torch.Tensor:
+        exec_mode = self._current_exec_mode(views.dtype)
+        if (
+            self._episode_views is not None
+            and self._episode_image_features is not None
+            and self._episode_exec_mode == exec_mode
+            and views.data_ptr() == self._episode_views.data_ptr()
+            and views._version == self._episode_views_version
+            and views.shape == self._episode_views.shape
+            and views.stride() == self._episode_views.stride()
+        ):
+            image_features = self._episode_image_features[selected_indices]
+        else:
+            with torch.no_grad():
+                selected = views[selected_indices]
+                image_features = self.image_encoder(selected.to(self.clip_dtype))
+                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        return self._logits_from_image_features(image_features)
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        image_features = self.encode_images(images)
+        return self._logits_from_image_features(image_features)
+
+
+def forward_selected_views(
+    model: nn.Module, views: torch.Tensor, selected_indices: torch.Tensor
+) -> torch.Tensor:
+    """Evaluate selected views using cached image features when supported by TPTClassifier."""
+    if hasattr(model, "forward_selected"):
+        return model.forward_selected(views, selected_indices)
+    return model(views[selected_indices])
 
 
 def select_confident_samples(logits: torch.Tensor, fraction: float | None = None,
@@ -303,19 +430,56 @@ def tune_prompt(model: TPTClassifier, views: torch.Tensor, optimizer, scaler,
     for _ in range(tta_steps):
         with torch.autocast(device_type=device.type, dtype=torch.float16,
                             enabled=device.type == "cuda"):
-            logits = model(views)
-            if initial_canonical_logits is None:
-                initial_canonical_logits = logits[:1].detach()
             if selected_indices is None:
+                logits = model(views)
+                initial_canonical_logits = logits[:1].detach()
                 logits, selected_indices = select_confident_samples(logits, selection_fraction)
             else:
-                logits = logits[selected_indices]
+                logits = forward_selected_views(model, views, selected_indices)
             loss = average_entropy(logits)
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
     return initial_canonical_logits
+
+
+def tune_prompt_trajectory(
+    model: TPTClassifier,
+    views: torch.Tensor,
+    optimizer,
+    scaler,
+    selection_fraction: float,
+    target_steps: Sequence[int],
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """Run one max(target_steps) trajectory and record original-view logits at each target step."""
+    max_step = max(target_steps)
+    target_set = set(target_steps)
+    initial_canonical_logits = None
+    selected_indices = None
+    step_logits: dict[int, torch.Tensor] = {}
+    for step_num in range(1, max_step + 1):
+        with torch.autocast(device_type=device.type, dtype=torch.float16,
+                            enabled=device.type == "cuda"):
+            if selected_indices is None:
+                logits = model(views)
+                initial_canonical_logits = logits[:1].detach()
+                logits, selected_indices = select_confident_samples(logits, selection_fraction)
+            else:
+                logits = forward_selected_views(model, views, selected_indices)
+            loss = average_entropy(logits)
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        if step_num in target_set:
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"
+            ):
+                step_logits[step_num] = model(views[:1]).detach()
+    assert initial_canonical_logits is not None
+    return initial_canonical_logits, step_logits
 
 
 def load_config(path: Path) -> dict:
@@ -354,6 +518,7 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     device_group = parser.add_mutually_exclusive_group()
     device_group.add_argument("--devices", nargs="+")
     device_group.add_argument("--device", help=argparse.SUPPRESS)
+    parser.add_argument("--workers-per-gpu", type=int)
     seed_group = parser.add_mutually_exclusive_group()
     seed_group.add_argument("--seeds", type=int, nargs="+")
     seed_group.add_argument("--seed", type=int, help=argparse.SUPPRESS)
@@ -361,6 +526,7 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     parser.add_argument("--views", type=int)
     parser.add_argument("--top-k", type=int)
     parser.add_argument("--augment", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--gpu-augment", action=argparse.BooleanOptionalAction, default=None)
     selection_group = parser.add_mutually_exclusive_group()
     selection_group.add_argument("--selection-fraction", type=float)
     selection_group.add_argument("--selection-fractions", type=float, nargs="+")
@@ -377,6 +543,7 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--print-frequency", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--subset-ratio", type=float)
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--plot-kind", choices=("auto", "ablation", "lr_steps"))
     parser.add_argument("--plot-config", type=Path)
@@ -457,6 +624,13 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
     for key in ("data_root", "class_index", "class_names", "model_root", "output_root"):
         values[key] = resolve_path(values[key])
 
+    values["workers_per_gpu"] = validate_workers_per_gpu(values["workers_per_gpu"])
+    if not isinstance(values["gpu_augment"], bool):
+        raise SystemExit("gpu_augment must be true or false")
+    if values["limit"] is not None and (isinstance(values["limit"], bool) or not isinstance(values["limit"], int) or values["limit"] < 1):
+        raise SystemExit("limit must be positive")
+    values["subset_ratio"] = validate_subset_and_limit(values["subset_ratio"], values["limit"])
+
     idea = values["idea"]
     if idea is not None and not isinstance(idea, str):
         raise SystemExit("idea must be a string or null")
@@ -464,7 +638,7 @@ def parse_args() -> tuple[argparse.Namespace, Path]:
         idea = "_".join(idea.split())
         if idea in {".", ".."} or any(character in idea for character in ("/", "\\", "\0")):
             raise SystemExit("idea must be a single directory-safe name without path separators")
-    values["idea"] = idea or None
+    values["idea"] = apply_subset_idea_guard(idea or None, values["subset_ratio"])
     if values["idea"] is not None:
         values["output_root"] = values["output_root"] / f"idea_{values['idea']}"
 
@@ -734,9 +908,10 @@ def accumulate_topk_correct(logits: torch.Tensor, labels: torch.Tensor,
 
 
 def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prompt_init: str, seed: int,
-                 selection_fraction: float, learning_rate: float, tta_steps: int,
+                 selection_fraction: float, learning_rate: float, tta_steps: int | tuple[int, ...] | list[int],
                  device_name: str, progress_position: int, log_path: str,
-                 origin_only_job: bool = False) -> dict:
+                 origin_only_job: bool = False) -> dict | list[dict]:
+    configure_cpu_threads(2)
     logger = setup_worker_logging(log_path)
     args = argparse.Namespace(**serialized_args)
     args.prompt_init = prompt_init
@@ -752,24 +927,35 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prom
         f"count={selected_view_count}" if args.selection_count_mode else
         f"fraction={selection_fraction:.2%}"
     )
+    trajectory_mode = isinstance(tta_steps, (list, tuple))
+    step_targets = sorted({int(s) for s in tta_steps}) if trajectory_mode else [int(tta_steps)]
+    steps_desc = f"{step_targets[0]}..{step_targets[-1]}" if len(step_targets) > 1 else str(step_targets[0])
     logger.info(
-        "starting %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%d on %s",
-        model_name, dataset_name, prompt_init, seed, mode_label, learning_rate, tta_steps, device,
+        "starting %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%s on %s",
+        model_name, dataset_name, prompt_init, seed, mode_label, learning_rate, steps_desc, device,
     )
 
     import clip
 
     class_index = load_class_index(args.class_index)
     all_names = load_class_names(args.class_names)
-    transform = TPTTransform(args.resolution, args.views, args.augment and not origin_only_job)
+    do_augment = args.augment and not origin_only_job
+    use_gpu_augment = bool(getattr(args, "gpu_augment", False) and do_augment and args.views > 1)
+    transform = TPTTransform(args.resolution, args.views, do_augment, gpu_augment=use_gpu_augment)
+    gpu_augmenter = GPUViewAugmenter(args.resolution, args.views) if use_gpu_augment else None
     full_dataset = VariantDataset(
         args.data_root / dataset_name, dataset_name, class_index, transform
     )
     candidate_indices = candidate_class_indices(full_dataset, dataset_name)
     candidate_names = [all_names[index] for index in candidate_indices]
     dataset: Dataset = full_dataset
+    subset_ratio = getattr(args, "subset_ratio", None)
     if args.limit is not None:
         dataset = Subset(full_dataset, range(min(args.limit, len(full_dataset))))
+    elif subset_ratio is not None and subset_ratio < 1.0:
+        sub_indices = stratified_subset_indices(full_dataset.samples, subset_ratio, seed)
+        if sub_indices is not None:
+            dataset = Subset(full_dataset, sub_indices)
 
     checkpoint = args.model_root / MODEL_FILES[model_name]
     if not checkpoint.is_file():
@@ -793,6 +979,7 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prom
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda",
         "persistent_workers": args.num_workers > 0,
+        "worker_init_fn": dataloader_worker_init if args.num_workers > 0 else None,
         "generator": generator,
     }
     if args.num_workers > 0:
@@ -800,95 +987,116 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prom
     loader = DataLoader(dataset, **loader_kwargs)
     global_indices = torch.tensor(candidate_indices, device=device)
     reported_k = max(args.top_k, 5)
-    correct_topk = [0] * reported_k
+    correct_by_step = {step_num: [0] * reported_k for step_num in step_targets}
     zero_shot_correct_topk = [0] * reported_k
     samples = 0
     started = time.perf_counter()
 
     progress = tqdm(
         loader,
-        desc=(f"{device} / {mode_label} / lr={learning_rate:g} / steps={tta_steps} / "
+        desc=(f"{device} / {mode_label} / lr={learning_rate:g} / steps={steps_desc} / "
               f"seed={seed} / "
               f"{model_name} / {dataset_name}"),
         unit="image",
         position=progress_position,
         leave=True,
     )
+    max_target_step = step_targets[-1]
     for view_list, labels in progress:
-        views = torch.cat(view_list, dim=0).to(device, non_blocking=True)
+        views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
         labels = labels.to(device, non_blocking=True)
         with torch.no_grad():
             model.reset()
         optimizer.state.clear()
         tune_fraction = 1.0 if origin_only_job else selection_fraction
-        zero_shot_logits = tune_prompt(
-            model, views, optimizer, scaler, tune_fraction, tta_steps, device
-        )
-        with torch.no_grad(), torch.autocast(
-                device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-            logits = model(views[:1])
-        accumulate_topk_correct(logits, labels, global_indices, correct_topk)
+        if len(step_targets) == 1:
+            only_step = step_targets[0]
+            zero_shot_logits = tune_prompt(
+                model, views, optimizer, scaler, tune_fraction, only_step, device
+            )
+            with torch.no_grad(), torch.autocast(
+                    device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                logits = model(views[:1])
+            accumulate_topk_correct(logits, labels, global_indices, correct_by_step[only_step])
+        else:
+            zero_shot_logits, step_logits_map = tune_prompt_trajectory(
+                model, views, optimizer, scaler, tune_fraction, step_targets, device
+            )
+            for step_num in step_targets:
+                accumulate_topk_correct(
+                    step_logits_map[step_num], labels, global_indices, correct_by_step[step_num]
+                )
         accumulate_topk_correct(
             zero_shot_logits, labels, global_indices, zero_shot_correct_topk
         )
         samples += labels.numel()
-        accuracy = 100 * correct_topk[0] / samples
+        accuracy = 100 * correct_by_step[max_target_step][0] / samples
         progress.set_postfix(top1=f"{accuracy:.2f}%")
         if samples % args.print_frequency == 0 or samples == len(dataset):
             logger.info("progress %d/%d top1=%.4f%%", samples, len(dataset), accuracy)
 
     elapsed = time.perf_counter() - started
-    result = Result(
-        method="TPT",
-        idea=args.idea,
-        model=model_name,
-        dataset=dataset_name,
-        samples=samples,
-        correct_top1=correct_topk[0],
-        correct_top5=correct_topk[4],
-        top1_accuracy=correct_topk[0] / samples,
-        top5_accuracy=correct_topk[4] / samples,
-        topk_correct=correct_topk[:args.top_k],
-        topk_accuracy=[count / samples for count in correct_topk[:args.top_k]],
-        zero_shot_correct_top1=zero_shot_correct_topk[0],
-        zero_shot_correct_top5=zero_shot_correct_topk[4],
-        zero_shot_top1_accuracy=zero_shot_correct_topk[0] / samples,
-        zero_shot_top5_accuracy=zero_shot_correct_topk[4] / samples,
-        zero_shot_topk_correct=zero_shot_correct_topk[:args.top_k],
-        zero_shot_topk_accuracy=[
-            count / samples for count in zero_shot_correct_topk[:args.top_k]
-        ],
-        candidate_classes=len(candidate_indices),
-        class_names_source=args.class_names.name,
-        prompt_init=args.prompt_init,
-        views=1 if origin_only_job else args.views,
-        selection_fraction=0.0 if origin_only_job else selection_fraction,
-        selection_count=0 if origin_only_job else selected_view_count,
-        augment=not origin_only_job,
-        only_origin=origin_only_job,
-        selected_views=1 if origin_only_job else selected_view_count,
-        tta_steps=tta_steps,
-        learning_rate=learning_rate,
-        weight_decay=args.weight_decay,
-        seed=seed,
-        device=str(device),
-        elapsed_minutes=elapsed / 60,
-        selection_mode="count" if args.selection_count_mode else "fraction",
-    )
-    logger.info(
-        "completed %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%d: "
-        "top1=%.4f%% top5=%.4f%% in %.2f min",
-        model_name, dataset_name, prompt_init, seed,
-        "Only origin" if result.only_origin else mode_label, learning_rate, tta_steps,
-        100 * result.top1_accuracy, 100 * result.top5_accuracy, result.elapsed_minutes,
-    )
+    aug_backend = "torchvision_v2_gpu" if use_gpu_augment else "pil_cpu"
+    built_results: list[Result] = []
+    for step_num in step_targets:
+        correct_topk = correct_by_step[step_num]
+        res = Result(
+            method="TPT",
+            idea=args.idea,
+            model=model_name,
+            dataset=dataset_name,
+            samples=samples,
+            correct_top1=correct_topk[0],
+            correct_top5=correct_topk[4],
+            top1_accuracy=correct_topk[0] / samples,
+            top5_accuracy=correct_topk[4] / samples,
+            topk_correct=correct_topk[:args.top_k],
+            topk_accuracy=[count / samples for count in correct_topk[:args.top_k]],
+            zero_shot_correct_top1=zero_shot_correct_topk[0],
+            zero_shot_correct_top5=zero_shot_correct_topk[4],
+            zero_shot_top1_accuracy=zero_shot_correct_topk[0] / samples,
+            zero_shot_top5_accuracy=zero_shot_correct_topk[4] / samples,
+            zero_shot_topk_correct=zero_shot_correct_topk[:args.top_k],
+            zero_shot_topk_accuracy=[
+                count / samples for count in zero_shot_correct_topk[:args.top_k]
+            ],
+            candidate_classes=len(candidate_indices),
+            class_names_source=args.class_names.name,
+            prompt_init=args.prompt_init,
+            views=1 if origin_only_job else args.views,
+            selection_fraction=0.0 if origin_only_job else selection_fraction,
+            selection_count=0 if origin_only_job else selected_view_count,
+            augment=not origin_only_job,
+            only_origin=origin_only_job,
+            selected_views=1 if origin_only_job else selected_view_count,
+            tta_steps=step_num,
+            learning_rate=learning_rate,
+            weight_decay=args.weight_decay,
+            seed=seed,
+            device=str(device),
+            elapsed_minutes=elapsed / 60,
+            selection_mode="count" if args.selection_count_mode else "fraction",
+            augmentation_backend=aug_backend,
+            subset_ratio=subset_ratio,
+        )
+        logger.info(
+            "completed %s / %s / prompt=%r / seed=%d / %s / lr=%g / steps=%d: "
+            "top1=%.4f%% top5=%.4f%% in %.2f min",
+            model_name, dataset_name, prompt_init, seed,
+            "Only origin" if res.only_origin else mode_label, learning_rate, step_num,
+            100 * res.top1_accuracy, 100 * res.top5_accuracy, res.elapsed_minutes,
+        )
+        built_results.append(res)
     # Each worker publishes its own artifacts before taking another queued job.
     # This remains independent of the parent collecting all futures successfully.
     del model
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    persist_task_outputs(args, result)
-    return asdict(result)
+    for res in built_results:
+        persist_task_outputs(args, res)
+    if trajectory_mode:
+        return [asdict(res) for res in built_results]
+    return asdict(built_results[0])
 
 
 def persist_task_outputs(args, result: Result) -> Path:
@@ -1252,36 +1460,50 @@ def main():
     logger.info("config: %s", config_path)
     logger.info("resolved arguments: %s", vars(args))
 
+    step_job_specs = (
+        [tuple(args.tta_step_values)]
+        if len(args.tta_step_values) > 1
+        else list(args.tta_step_values)
+    )
     ablation_jobs = [
-        (model_name, dataset_name, prompt_init, fraction, learning_rate, steps, seed, False)
-        for (model_name, dataset_name, prompt_init, fraction, learning_rate, steps, seed) in product(
+        (model_name, dataset_name, prompt_init, fraction, learning_rate, steps_spec, seed, False)
+        for (model_name, dataset_name, prompt_init, fraction, learning_rate, steps_spec, seed) in product(
             args.models, args.datasets, args.prompt_init_values, args.selection_values,
-            args.learning_rate_values, args.tta_step_values, args.seeds,
+            args.learning_rate_values, step_job_specs, args.seeds,
         )
     ]
     origin_jobs = []
     if args.only_origin and args.augment:
         origin_jobs = [
-            (model_name, dataset_name, prompt_init, 0.0, learning_rate, steps, seed, True)
+            (model_name, dataset_name, prompt_init, 0.0, learning_rate, steps_spec, seed, True)
             for model_name in args.models
             for dataset_name in args.datasets
             for prompt_init in args.prompt_init_values
             for learning_rate in args.learning_rate_values
-            for steps in args.tta_step_values
+            for steps_spec in step_job_specs
             for seed in args.seeds
         ]
     jobs = ablation_jobs + origin_jobs
-    worker_count = min(len(args.devices), len(jobs))
-    devices = args.devices[:worker_count]
+    execution_slots = expand_device_slots(args.devices, getattr(args, "workers_per_gpu", 1))
+    worker_count = min(len(execution_slots), len(jobs))
+    devices = execution_slots[:worker_count]
     assignments = [[] for _ in devices]
     for index, job in enumerate(jobs):
         assignments[index % worker_count].append(job)
+    logical_total = (
+        len(ablation_jobs) * len(args.tta_step_values)
+        + len(origin_jobs) * len(args.tta_step_values)
+    )
+    coalesced_note = (
+        f" (coalesced from {logical_total} step-tasks)"
+        if logical_total != len(jobs) else ""
+    )
     print(
-        f"[INFO] scheduling {len(jobs)} TPT jobs across {worker_count} devices: "
+        f"[INFO] scheduling {len(jobs)} TPT jobs{coalesced_note} across {worker_count} worker slots: "
         f"{', '.join(devices)}",
         flush=True,
     )
-    logger.info("assignments: %s", dict(zip(devices, assignments)))
+    logger.info("assignments: %s", list(zip(devices, assignments)))
 
     seed_log_paths = {}
     for seed in args.seeds:
@@ -1325,13 +1547,13 @@ def main():
             for _ in devices
         ]
         futures = {}
-        for executor, device_name, device_jobs in zip(executors, devices, assignments):
+        for slot_index, (executor, device_name, device_jobs) in enumerate(zip(executors, devices, assignments)):
             for (model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
                  tta_steps, seed, origin_only_job) in device_jobs:
                 future = executor.submit(
                     evaluate_job, serialized_args, model_name, dataset_name, prompt_init, seed,
                     selection_fraction, learning_rate, tta_steps, device_name,
-                    devices.index(device_name), seed_log_paths[seed], origin_only_job,
+                    slot_index, seed_log_paths[seed], origin_only_job,
                 )
                 futures[future] = (
                     model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
@@ -1339,30 +1561,33 @@ def main():
                 )
 
         for future in as_completed(futures):
-            result = Result(**future.result())
-            results.append(result)
-            results.sort(key=lambda item: (
-                model_order[item.model], dataset_order[item.dataset],
-                prompt_order[item.prompt_init],
-                fraction_order[item.selection_fraction],
-                learning_rate_order[item.learning_rate],
-                tta_step_order[item.tta_steps], seed_order[item.seed]
-            ))
-            seed_results = [item for item in results if item.seed == result.seed]
-            write_results(seed_results, args.output_root / f"seed_{result.seed}")
-            mode_label = (
-                "Only origin" if result.only_origin else
-                f"count={result.selection_count}" if args.selection_count_mode else
-                f"fraction={result.selection_fraction:.2%}"
-            )
-            print(
-                f"[RESULT] {result.device} prompt={result.prompt_init!r} {mode_label} lr={result.learning_rate:g} "
-                f"steps={result.tta_steps} "
-                f"seed={result.seed} {result.model} {result.dataset}: "
-                f"{result.correct_top1}/{result.samples} "
-                f"({100 * result.top1_accuracy:.4f}%)",
-                flush=True,
-            )
+            payload = future.result()
+            payload_items = [payload] if isinstance(payload, dict) else list(payload)
+            for raw_item in payload_items:
+                result = Result(**raw_item)
+                results.append(result)
+                results.sort(key=lambda item: (
+                    model_order[item.model], dataset_order[item.dataset],
+                    prompt_order[item.prompt_init],
+                    fraction_order[item.selection_fraction],
+                    learning_rate_order[item.learning_rate],
+                    tta_step_order[item.tta_steps], seed_order[item.seed]
+                ))
+                seed_results = [item for item in results if item.seed == result.seed]
+                write_results(seed_results, args.output_root / f"seed_{result.seed}")
+                mode_label = (
+                    "Only origin" if result.only_origin else
+                    f"count={result.selection_count}" if args.selection_count_mode else
+                    f"fraction={result.selection_fraction:.2%}"
+                )
+                print(
+                    f"[RESULT] {result.device} prompt={result.prompt_init!r} {mode_label} lr={result.learning_rate:g} "
+                    f"steps={result.tta_steps} "
+                    f"seed={result.seed} {result.model} {result.dataset}: "
+                    f"{result.correct_top1}/{result.samples} "
+                    f"({100 * result.top1_accuracy:.4f}%)",
+                    flush=True,
+                )
 
     summary_root = args.output_root / "summary"
     write_results(results, summary_root)

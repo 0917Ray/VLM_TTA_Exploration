@@ -15,11 +15,22 @@ import shutil
 import statistics
 import sys
 
+import numpy as np
+from scipy.stats import kendalltau, rankdata, spearmanr
 import torch
 import yaml
 
 from artifact_paths import artifact_path, writable
 from output_summaries import partition_summaries
+
+from runtime_optimizations import (
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
+
+configure_cpu_threads(2)
 
 base = importlib.import_module('12_evaluate_delta_energy_and_entropy')
 accuracy_plots = importlib.import_module('13_plot_loss_accuracy')
@@ -27,8 +38,9 @@ shared = base.shared
 ROOT = base.ROOT
 SELECTION_CRITERIA = {
     'low_entropy': 'lowest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
-    'high_entropy': 'highest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
     'low_energy': 'lowest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
+    'high_delta_energy': 'highest per-view marginal energy gap Delta E_v = E_{1,v} - E_{0,v} (top-n independently zeroed Ec mean minus E0)',
+    'high_entropy': 'highest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
     'high_energy': 'highest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
 }
 DEFAULT_SELECTION_CRITERION = 'low_entropy'
@@ -47,6 +59,14 @@ WEIGHTED_LOSSES = (
     'entropy_plus_energy',
     'entropy_plus_exp_energy',
 )
+DELTA_ENERGY_LOSSES = (
+    'entropy_minus_delta_energy',
+    'entropy_plus_exp_neg_delta_energy',
+    'neg_delta_energy',
+)
+N_DEPENDENT_SELECTION_CRITERIA = (
+    'high_delta_energy',
+)
 IDENTITY_FIELDS = ('selection_key', 'selection_count', 'selection_criterion', 'loss_function', 'lambda_weight')
 DEFAULTS = {**base.DEFAULTS, 'output_root': 'runs/13_tpt_loss_functions',
             'selection_fractions': True, 'fraction_options': None,
@@ -59,7 +79,8 @@ LOSS_PROTOCOL = {
     'energy': 'free energy E_v = -tau * logsumexp(s^(v) / tau) per selected view, then arithmetic mean over views; only E-decreasing objectives retained',
     'delta_energy': 'E1 - E0 per selected view, then arithmetic mean over views; only Delta E-increasing objectives retained',
     'exponential': 'exponentiate each selected-view -Delta E_v or E_v before averaging; no clipping',
-    'selection': 'per-view entropy or energy ranked in FP64 with stable view-index tie-breaking; supports fraction_options or count_options',
+    'selection': 'per-view entropy, free energy, or top-n marginal delta energy ranked in FP64 with stable view-index tie-breaking; supports fraction_options or count_options',
+    'ranking_comparison': 'when >=2 selection_criteria are configured, compare all views selection preference ranks against low_entropy via Kendall tau-b and Spearman rho (average ranks for ties)',
     'gradients': 'differentiate E_v, E0, and E1 in FP64; only top-n ranks independently zeroed for E1; each Ec sums all K classes',
     'lambda': 'nonnegative; only four combined objectives sweep lambdas; three pure objectives use null',
     'evaluation': 'original center-crop before and after one episodic AdamW step',
@@ -90,13 +111,13 @@ def parse_args(argv=None):
     for key in DEFAULTS:
         if key in selection_keys:
             continue
-        if key == 'plot':
-            parser.add_argument('--plot', action=argparse.BooleanOptionalAction, default=None)
+        if key in ('plot', 'gpu_augment'):
+            parser.add_argument('--' + key.replace('_', '-'), action=argparse.BooleanOptionalAction, default=None)
         elif key in list_types:
             parser.add_argument('--' + key.replace('_', '-'), nargs='+', type=list_types[key])
         else:
-            kind = int if key in ('views', 'resolution', 'num_workers', 'print_frequency', 'limit') else (
-                float if key in ('tau', 'weight_decay') else str)
+            kind = int if key in ('views', 'resolution', 'num_workers', 'print_frequency', 'limit', 'workers_per_gpu') else (
+                float if key in ('tau', 'weight_decay', 'subset_ratio') else str)
             parser.add_argument('--' + key.replace('_', '-'), type=kind)
     sel_group = parser.add_mutually_exclusive_group()
     sel_group.add_argument('--selection-fraction', type=float)
@@ -122,7 +143,10 @@ def parse_args(argv=None):
             config = {**config, 'selection_fractions': True, 'selection_counts': False,
                       'fraction_options': [config['selection_fraction']]}
     plot_override = cli.pop('plot')
+    gpu_aug_override = cli.pop('gpu_augment', None)
     values = {**DEFAULTS, **config, **{k: v for k, v in cli.items() if v is not None}}
+    if gpu_aug_override is not None:
+        values['gpu_augment'] = gpu_aug_override
     if cli_fraction is not None or cli_fractions is not None:
         values.update(selection_fractions=True, selection_counts=False,
                       fraction_options=cli_fractions if cli_fractions is not None else [cli_fraction])
@@ -154,6 +178,10 @@ def parse_args(argv=None):
             continue
         if type(x) is not int or x < (0 if key == 'num_workers' else 1):
             parser.error(f'Invalid {key}')
+    values['workers_per_gpu'] = validate_workers_per_gpu(values.get('workers_per_gpu', 1), error_fn=parser.error)
+    if type(values.get('gpu_augment', False)) is not bool:
+        parser.error('gpu_augment must be boolean')
+    values['subset_ratio'] = validate_subset_and_limit(values.get('subset_ratio'), values['limit'], error_fn=parser.error)
     max_n = 200 if any(d in ('imagenet-a', 'imagenet-r') for d in values['datasets']) else 1000
     if any(type(n) is not int or not 1 <= n <= max_n for n in values['n']):
         parser.error(f'n must contain positive integers no greater than {max_n}')
@@ -235,6 +263,7 @@ def parse_args(argv=None):
     values['plot'] = plot
     for key in ('idea', 'run_name'):
         values[key] = shared.safe_component(values[key], key)
+    values['idea'] = apply_subset_idea_guard(values['idea'], values['subset_ratio'])
     parent = values['output_root']
     if values['idea']:
         parent /= 'idea_' + values['idea']
@@ -242,27 +271,90 @@ def parse_args(argv=None):
     return argparse.Namespace(**values), source
 
 
-def select_views(logits: torch.Tensor, selection_count: int,
-                 criterion: str = DEFAULT_SELECTION_CRITERION, tau: float = 1.) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select views by FP64 per-view entropy or energy while preserving logit autograd."""
+def view_selection_scores(logits: torch.Tensor, criterion: str = DEFAULT_SELECTION_CRITERION,
+                          tau: float = 1., n: int = 1) -> tuple[torch.Tensor, bool]:
+    """Compute detached FP64 per-view selection scores and whether higher scores are preferred."""
     if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
         raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
-    if type(selection_count) is not int or not 1 <= selection_count <= logits.shape[0]:
-        raise ValueError(f'selection_count must be an integer between 1 and {logits.shape[0]}')
     if criterion not in SELECTION_CRITERIA:
         raise ValueError(f'Unknown selection criterion: {criterion}')
     if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
         raise ValueError('tau must be finite and positive')
+    if type(n) is not int or not 1 <= n <= logits.shape[1]:
+        raise ValueError('n must be between 1 and the number of classes')
     z = logits.detach().double()
     if criterion in ('low_entropy', 'high_entropy'):
         p = z.softmax(dim=-1)
         scores = -torch.special.xlogy(p, p).sum(dim=-1)
-    else:
+        descending = criterion == 'high_entropy'
+    elif criterion in ('low_energy', 'high_energy'):
         scores = -tau * (z / tau).logsumexp(dim=-1)
+        descending = criterion == 'high_energy'
+    elif criterion == 'high_delta_energy':
+        scores = delta_energy_per_view(z, tau=tau, n=n)
+        descending = True
+    else:
+        raise AssertionError(f'Unhandled selection criterion: {criterion}')
     if not torch.isfinite(scores).all():
-        raise RuntimeError('Non-finite view selection scores; check logits and tau')
-    indices = torch.argsort(scores, dim=0, descending=criterion.startswith('high_'), stable=True)[:selection_count]
+        raise RuntimeError('Non-finite view selection scores; check logits, tau and n')
+    return scores, descending
+
+
+def select_views(logits: torch.Tensor, selection_count: int,
+                 criterion: str = DEFAULT_SELECTION_CRITERION, tau: float = 1., n: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select views by FP64 per-view entropy, energy, or top-n Delta Energy while preserving logit autograd."""
+    if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
+        raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
+    if type(selection_count) is not int or not 1 <= selection_count <= logits.shape[0]:
+        raise ValueError(f'selection_count must be an integer between 1 and {logits.shape[0]}')
+    scores, descending = view_selection_scores(logits, criterion=criterion, tau=tau, n=n)
+    indices = torch.argsort(scores, dim=0, descending=descending, stable=True)[:selection_count]
     return logits[indices], indices
+
+
+@torch.no_grad()
+def compute_selection_rank_agreement(logits: torch.Tensor, criterion: str,
+                                     tau: float = 1., n: int = 1,
+                                     reference: str = DEFAULT_SELECTION_CRITERION) -> dict:
+    """Compare full-view selection preference ordering of `criterion` against `reference` (`low_entropy`)."""
+    ref_scores, ref_desc = view_selection_scores(logits, criterion=reference, tau=tau, n=n)
+    crit_scores, crit_desc = view_selection_scores(logits, criterion=criterion, tau=tau, n=n)
+    num_views = int(logits.shape[0])
+    if num_views < 2:
+        return {
+            'rank_views': num_views,
+            'rank_kendall_tau_vs_low_entropy': None,
+            'rank_spearman_rho_vs_low_entropy': None,
+            'rank_corr_undefined_reason': 'fewer_than_2_views',
+        }
+    ref_pref = (-ref_scores if ref_desc else ref_scores).cpu().numpy()
+    crit_pref = (-crit_scores if crit_desc else crit_scores).cpu().numpy()
+    if np.ptp(ref_pref) == 0 or np.ptp(crit_pref) == 0:
+        return {
+            'rank_views': num_views,
+            'rank_kendall_tau_vs_low_entropy': None,
+            'rank_spearman_rho_vs_low_entropy': None,
+            'rank_corr_undefined_reason': 'constant_selection_scores',
+        }
+    if criterion == reference:
+        return {
+            'rank_views': num_views,
+            'rank_kendall_tau_vs_low_entropy': 1.0,
+            'rank_spearman_rho_vs_low_entropy': 1.0,
+            'rank_corr_undefined_reason': None,
+        }
+    ref_ranks = rankdata(ref_pref, method='average')
+    crit_ranks = rankdata(crit_pref, method='average')
+    kt = float(kendalltau(ref_ranks, crit_ranks, variant='b').statistic)
+    sr = float(spearmanr(ref_ranks, crit_ranks).statistic)
+    if not (math.isfinite(kt) and math.isfinite(sr)):
+        raise RuntimeError('Unexpected non-finite view rank correlation')
+    return {
+        'rank_views': num_views,
+        'rank_kendall_tau_vs_low_entropy': kt,
+        'rank_spearman_rho_vs_low_entropy': sr,
+        'rank_corr_undefined_reason': None,
+    }
 
 
 def energy_per_view(logits: torch.Tensor, tau: float = 1.) -> torch.Tensor:
@@ -342,8 +434,63 @@ def training_objective(logits, loss_function, lambda_weight=None, tau=1., n=1):
                   'optimizer_weighted_energy_term': contribution, 'optimizer_loss': loss}
 
 
+def is_n_invariant_task(spec: dict) -> bool:
+    """Return True iff neither view selection nor the optimization objective depends on top-n zeroing."""
+    criterion = spec.get('selection_criterion', DEFAULT_SELECTION_CRITERION)
+    loss_name = spec.get('loss_function')
+    return (
+        criterion not in N_DEPENDENT_SELECTION_CRITERIA
+        and loss_name not in DELTA_ENERGY_LOSSES
+    )
+
+
+def n_invariant_coalesce_key(spec: dict) -> tuple | None:
+    """Group n-invariant tasks (e.g. entropy loss under low_entropy/low_energy) into 1 single GPU pass."""
+    if not is_n_invariant_task(spec):
+        return None
+    return (
+        spec['dataset'],
+        spec['seed'],
+        spec['model'],
+        spec['learning_rate'],
+        spec.get('selection_key') or 'default',
+        spec.get('selection_count'),
+        spec.get('selection_criterion') or DEFAULT_SELECTION_CRITERION,
+        spec['loss_function'],
+        spec.get('lambda_weight'),
+    )
+
+
+def resolve_task_n(spec: dict, args) -> int:
+    """Resolve and verify a single shared top-n parameter across view selection and Delta Energy losses."""
+    spec_n = spec.get('n')
+    args_n = getattr(args, 'n', None)
+    if spec_n is not None and args_n is not None and not isinstance(args_n, (list, tuple)):
+        if type(args_n) is bool or int(spec_n) != int(args_n):
+            raise ValueError(f'Task spec n ({spec_n}) disagrees with args.n ({args_n})')
+    raw_n = spec_n if spec_n is not None else args_n
+    if type(raw_n) is not int or raw_n < 1:
+        raise ValueError(f'Expected positive integer task n, got {raw_n!r}')
+    if spec.get('selection_n') is not None and int(spec['selection_n']) != raw_n:
+        raise ValueError(f"high_delta_energy selection_n ({spec['selection_n']}) disagrees with task n ({raw_n})")
+    if spec.get('loss_n') is not None and int(spec['loss_n']) != raw_n:
+        raise ValueError(f"Delta Energy loss_n ({spec['loss_n']}) disagrees with task n ({raw_n})")
+    if (spec.get('selection_criterion') in N_DEPENDENT_SELECTION_CRITERIA
+            and spec.get('loss_function') in DELTA_ENERGY_LOSSES
+            and spec.get('selection_n') is not None and spec.get('loss_n') is not None
+            and int(spec['selection_n']) != int(spec['loss_n'])):
+        raise ValueError(
+            f"high_delta_energy selection_n ({spec['selection_n']}) must equal Delta Energy loss_n ({spec['loss_n']})"
+        )
+    return raw_n
+
+
 def adapt(model, views, spec, args, device, scaler):
     criterion = spec.get('selection_criterion', DEFAULT_SELECTION_CRITERION)
+    task_n = resolve_task_n(spec, args)
+    sibling_specs = spec.get('sibling_specs') or []
+    if sibling_specs and not is_n_invariant_task(spec):
+        raise RuntimeError(f'Cannot coalesce n-dependent task across multiple n: {criterion} / {spec.get("loss_function")}')
     theta0 = model.prompt_learner.ctx.detach().clone()
     optimizer = torch.optim.AdamW(
         [model.prompt_learner.ctx], lr=spec['learning_rate'], weight_decay=args.weight_decay
@@ -354,9 +501,9 @@ def adapt(model, views, spec, args, device, scaler):
             model.prompt_learner.ctx.copy_(theta0)
         with shared.autocast_context(device):
             initial_logits = model(views)
-            selected_logits, selected = select_views(initial_logits, args.selection_count, criterion, args.tau)
+            selected_logits, selected = select_views(initial_logits, args.selection_count, criterion, args.tau, task_n)
             loss, terms = training_objective(selected_logits, spec['loss_function'], spec['lambda_weight'],
-                                             args.tau, args.n)
+                                             args.tau, task_n)
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite objective during one-step TPT')
         optimizer.zero_grad(set_to_none=True)
@@ -371,6 +518,26 @@ def adapt(model, views, spec, args, device, scaler):
                 amp_retries=retries,
                 prompt_update_l2=(model.prompt_learner.ctx.detach() - theta0).double().norm().item(),
             )
+            configured_criteria = getattr(args, 'selection_criteria', None)
+            multi_criteria = isinstance(configured_criteria, (list, tuple)) and len(configured_criteria) > 1
+            if multi_criteria:
+                diagnostics.update(
+                    compute_selection_rank_agreement(initial_logits, criterion, tau=args.tau, n=task_n)
+                )
+            if sibling_specs:
+                per_n = {}
+                detached_sel = selected_logits.detach()
+                for sib in sibling_specs:
+                    sib_n = int(sib['args']['n'])
+                    sib_entry = {
+                        'optimizer_delta_energy': delta_energy_per_view(detached_sel, args.tau, sib_n).mean().item(),
+                    }
+                    if multi_criteria:
+                        sib_entry.update(
+                            compute_selection_rank_agreement(initial_logits, criterion, tau=args.tau, n=sib_n)
+                        )
+                    per_n[sib_n] = sib_entry
+                diagnostics['_per_n_diagnostics'] = per_n
             return selected.detach(), diagnostics
         retries += 1
         if retries >= 16:
@@ -393,7 +560,13 @@ def build_tasks(args):
                     weights = args.lambdas if loss_function in WEIGHTED_LOSSES else [None]
                     for weight in weights:
                         spec = dict(parent)
-                        spec['args'] = {**parent['args'], **selection}
+                        task_n = int(parent['n'])
+                        spec['n'] = task_n
+                        spec['args'] = {**parent['args'], **selection, 'n': task_n}
+                        selection_n = task_n if criterion in N_DEPENDENT_SELECTION_CRITERIA else None
+                        loss_n = task_n if loss_function in DELTA_ENERGY_LOSSES else None
+                        if selection_n is not None and loss_n is not None and selection_n != loss_n:
+                            raise ValueError(f'Mismatched Delta Energy n: selection_n={selection_n}, loss_n={loss_n}')
                         label = 'loss_' + loss_function
                         if weight is not None:
                             label += '__lambda_' + shared.rate_slug(weight)
@@ -401,7 +574,9 @@ def build_tasks(args):
                         spec.update(**selection,
                                     selection_criterion=criterion,
                                     selection_definition=SELECTION_CRITERIA[criterion],
+                                    selection_n=selection_n,
                                     loss_function=loss_function, lambda_weight=weight,
+                                    loss_n=loss_n,
                                     task_root=str(task_dir),
                                     loss_definition=LOSS_FUNCTIONS[loss_function], loss_protocol=LOSS_PROTOCOL)
                         # Energy is part of optimization even if its evaluation plots are disabled.
@@ -427,12 +602,133 @@ def accuracy_row(result):
     return row
 
 
+def selection_summary_row(result):
+    base_row = accuracy_row(result)
+    counts = result.get('accuracy_transition_counts') or {}
+    w2c = result.get('wrong_to_correct', counts.get('wrong_to_correct'))
+    c2w = result.get('correct_to_wrong', counts.get('correct_to_wrong'))
+    net_gain = result.get('net_correct_gain', (w2c - c2w) if (w2c is not None and c2w is not None) else None)
+    rank_info = result.get('rank_correlation_vs_low_entropy') or {}
+    return {
+        **{k: base_row[k] for k in ('model', 'dataset', 'seed', 'learning_rate', 'tau', 'n',
+                                    *IDENTITY_FIELDS, 'samples', 'zero_shot_top1')},
+        'selected_entropy_mean': result.get('selected_entropy_mean'),
+        'selected_energy_mean': result.get('selected_energy_mean'),
+        'selected_delta_energy_mean': result.get('selected_delta_energy_mean'),
+        'wrong_to_correct': w2c,
+        'correct_to_wrong': c2w,
+        'net_correct_gain': net_gain,
+        'tpt_top1': base_row['tpt_top1'],
+        'top1_gain': base_row['top1_gain'],
+        'kendall_tau_vs_low_entropy_mean': rank_info.get('kendall_tau_mean'),
+        'kendall_tau_vs_low_entropy_std': rank_info.get('kendall_tau_std'),
+        'spearman_rho_vs_low_entropy_mean': rank_info.get('spearman_rho_mean'),
+        'spearman_rho_vs_low_entropy_std': rank_info.get('spearman_rho_std'),
+    }
+
+
+def ranking_correlation_rows(results):
+    criteria_order = list(SELECTION_CRITERIA)
+    grouped = {}
+    for result in results:
+        info = result.get('rank_correlation_vs_low_entropy')
+        if not isinstance(info, dict):
+            continue
+        criterion = result.get('selection_criterion') or info.get('selection_criterion') or DEFAULT_SELECTION_CRITERION
+        views = info.get('views')
+        if views is None and isinstance(result.get('args'), dict):
+            views = result['args'].get('views')
+        key = (
+            str(result['dataset']),
+            str(result['model']),
+            int(result['seed']),
+            int(views) if views is not None else 0,
+            float(result['tau']),
+            int(result['n']),
+            criterion,
+        )
+        candidate = {
+            'dataset': result['dataset'],
+            'model': result['model'],
+            'seed': result['seed'],
+            'views': views,
+            'tau': result['tau'],
+            'n': result['n'],
+            'selection_criterion': criterion,
+            'reference_criterion': info.get('reference_criterion', DEFAULT_SELECTION_CRITERION),
+            'samples': info['samples'],
+            'valid_samples': info['valid_samples'],
+            'invalid_samples': info['invalid_samples'],
+            'kendall_tau_mean': info['kendall_tau_mean'],
+            'kendall_tau_std': info['kendall_tau_std'],
+            'spearman_rho_mean': info['spearman_rho_mean'],
+            'spearman_rho_std': info['spearman_rho_std'],
+            'std_ddof': info.get('std_ddof', 0),
+        }
+        if key in grouped:
+            prev = grouped[key]
+            if prev['samples'] != candidate['samples'] or prev['valid_samples'] != candidate['valid_samples']:
+                raise ValueError(f'Inconsistent view ranking sample counts across tasks for {key}')
+            for field in ('kendall_tau_mean', 'spearman_rho_mean'):
+                if (prev[field] is None) != (candidate[field] is None) or (
+                    prev[field] is not None and not math.isclose(prev[field], candidate[field], rel_tol=0.0, abs_tol=1e-5)
+                ):
+                    raise ValueError(f'Inconsistent {field} across tasks for {key}')
+        else:
+            grouped[key] = candidate
+    return sorted(
+        grouped.values(),
+        key=lambda r: (
+            str(r['dataset']),
+            str(r['model']),
+            float(r['tau']),
+            int(r['n']),
+            int(r['views'] or 0),
+            criteria_order.index(r['selection_criterion']) if r['selection_criterion'] in criteria_order else len(criteria_order),
+            r['selection_criterion'],
+            int(r['seed']),
+        ),
+    )
+
+
 def write_task_accuracy(root, records, result):
-    result['accuracy_transition_counts'] = {
+    counts = {
         group: sum(r['accuracy_transition'] == group for r in records) for group in shared.ACCURACY_TRANSITIONS}
+    result['accuracy_transition_counts'] = counts
+    result['wrong_to_correct'] = counts['wrong_to_correct']
+    result['correct_to_wrong'] = counts['correct_to_wrong']
+    result['net_correct_gain'] = counts['wrong_to_correct'] - counts['correct_to_wrong']
     result['optimizer_loss_mean'] = statistics.mean(r['optimizer_loss'] for r in records)
     result['samples_with_prompt_update'] = sum(r['prompt_update_l2'] > 0 for r in records)
+    for src_field, dst_field in (
+        ('optimizer_entropy', 'selected_entropy_mean'),
+        ('optimizer_energy', 'selected_energy_mean'),
+        ('optimizer_delta_energy', 'selected_delta_energy_mean'),
+    ):
+        if records and all(src_field in r for r in records):
+            result[dst_field] = statistics.mean(r[src_field] for r in records)
+    if records and 'rank_kendall_tau_vs_low_entropy' in records[0]:
+        valid_taus = [r['rank_kendall_tau_vs_low_entropy'] for r in records
+                      if r.get('rank_kendall_tau_vs_low_entropy') is not None]
+        valid_rhos = [r['rank_spearman_rho_vs_low_entropy'] for r in records
+                      if r.get('rank_spearman_rho_vs_low_entropy') is not None]
+        if len(valid_taus) != len(valid_rhos):
+            raise ValueError('Mismatched valid sample counts between Kendall tau and Spearman rho')
+        result['rank_correlation_vs_low_entropy'] = {
+            'reference_criterion': DEFAULT_SELECTION_CRITERION,
+            'selection_criterion': result.get('selection_criterion', DEFAULT_SELECTION_CRITERION),
+            'views': records[0].get('rank_views'),
+            'samples': len(records),
+            'valid_samples': len(valid_taus),
+            'invalid_samples': len(records) - len(valid_taus),
+            'kendall_tau_mean': statistics.mean(valid_taus) if valid_taus else None,
+            'kendall_tau_std': statistics.pstdev(valid_taus) if valid_taus else None,
+            'spearman_rho_mean': statistics.mean(valid_rhos) if valid_rhos else None,
+            'spearman_rho_std': statistics.pstdev(valid_rhos) if valid_rhos else None,
+            'std_ddof': 0,
+        }
     base.write_tables(root, 'accuracy_results', [accuracy_row(result)])
+    base.write_tables(root, 'selection_summary', [selection_summary_row(result)])
 
 
 def _formula_label(loss_name, lambda_weight):
@@ -472,7 +768,258 @@ def _selection_display(selection_key, selection_count):
     return f'{key} (k={selection_count})' if selection_count is not None else str(key)
 
 
-def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned_total: int | None = None) -> str:
+def _fmt_optional_float(val, fmt='.4f'):
+    return 'n/a' if val is None else format(float(val), fmt)
+
+
+def _fmt_optional_int(val, signed=False):
+    if val is None:
+        return 'n/a'
+    return f'{int(val):+d}' if signed else f'{int(val)}'
+
+
+def _render_ranking_correlation_table(ranking_rows: list[dict]) -> list[str]:
+    if not ranking_rows:
+        return []
+    lines = [
+        '> 注：对每张图像的全部候选视图（如 `views=64`）按各选择方案从“最优先选中”到“最后淘汰”计算偏好名次（并列取平均名次），与 `low_entropy` 偏好名次逐视图配对计算带并列校正的 Kendall\'s Tau（tau-b）与 Spearman\'s Rho；均值与总体标准差（`ddof=0`）在有效图像上统计。',
+        '',
+        '| 数据集 | 模型 | seed | views | τ | n | 筛选条件 | 对比基准 | 有效样本 / 总样本 | Kendall\'s Tau (均值 ± SD) | Spearman\'s Rho (均值 ± SD) |',
+        '| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |',
+    ]
+    for r in ranking_rows:
+        views_str = 'n/a' if r.get('views') is None else str(r['views'])
+        kt_str = (
+            'n/a' if r['kendall_tau_mean'] is None
+            else f"{r['kendall_tau_mean']:+.4f} ± {r['kendall_tau_std']:.4f}"
+        )
+        sr_str = (
+            'n/a' if r['spearman_rho_mean'] is None
+            else f"{r['spearman_rho_mean']:+.4f} ± {r['spearman_rho_std']:.4f}"
+        )
+        lines.append(
+            f"| {r['dataset']} | {r['model']} | {r['seed']} | {views_str} | {r['tau']:g} | {r['n']} | "
+            f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | "
+            f"{r['valid_samples']} / {r['samples']} | {kt_str} | {sr_str} |"
+        )
+    lines.append('')
+    return lines
+
+
+def _render_selection_effect_tables(selection_rows: list[dict], *, heading_prefix: str = '### 5.') -> list[str]:
+    ordered = sorted(selection_rows, key=_accuracy_sort_key)
+    if not ordered:
+        return []
+    global_best = max(r['tpt_top1'] for r in ordered)
+    is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
+    loss_order = list(accuracy_plots.ALL_LOSS_LABELS)
+    criteria_order = list(SELECTION_CRITERIA)
+
+    grouped: dict[tuple, list[dict]] = defaultdict(list)
+    for row in ordered:
+        g_key = (
+            row['dataset'], row['model'], row['seed'], row['n'],
+            row['learning_rate'], row['tau'],
+            row.get('selection_key') or 'default', row.get('selection_count'),
+            row['loss_function'], row['lambda_weight'],
+        )
+        grouped[g_key].append(row)
+
+    sorted_keys = sorted(
+        grouped,
+        key=lambda k: (
+            str(k[0]), str(k[1]), float(k[4]), float(k[5]), int(k[3]), str(k[6]), int(k[2]),
+            loss_order.index(k[8]) if k[8] in loss_order else len(loss_order), k[8],
+            -1.0 if k[9] is None else float(k[9]),
+        ),
+    )
+    lines = []
+    for idx, g_key in enumerate(sorted_keys, 1):
+        dataset, model, seed, n, lr, tau, sel_key, sel_cnt, loss_name, lam = g_key
+        group = sorted(
+            grouped[g_key],
+            key=lambda r: (
+                criteria_order.index(r['selection_criterion'])
+                if r['selection_criterion'] in criteria_order else len(criteria_order),
+                r['selection_criterion'],
+            ),
+        )
+        group_best = max(r['tpt_top1'] for r in group)
+        formula = _formula_label(loss_name, lam)
+        lines += [
+            f'{heading_prefix}{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | Loss = **{formula}**（Zero-Shot `{group[0]["zero_shot_top1"]*100:.2f}%`）',
+            '',
+            '| 筛选条件 | 选中视图平均熵 $H_{\\text{sel}}$ | 选中视图平均 Energy $E_{\\text{sel}}$ | 选中视图平均 $\\Delta E_{\\text{sel}}$ | 纠错数 (W→C) | 误伤数 (C→W) | 净增样本 | TPT 准确率 (%) |',
+            '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+        ]
+        for row in group:
+            best = math.isclose(row['tpt_top1'], group_best, rel_tol=0.0, abs_tol=1e-12)
+            star = ' ★' if is_global_best(row['tpt_top1']) else ''
+            crit_cell = _bold_if(f"`{row['selection_criterion']}`", best)
+            acc_cell = _bold_if(f"{row['tpt_top1']*100:.2f}%{star}", best)
+            net_cell = _bold_if(_fmt_optional_int(row.get('net_correct_gain'), signed=True), best)
+            lines.append(
+                f"| {crit_cell} | {_fmt_optional_float(row.get('selected_entropy_mean'))} | "
+                f"{_fmt_optional_float(row.get('selected_energy_mean'))} | "
+                f"{_fmt_optional_float(row.get('selected_delta_energy_mean'))} | "
+                f"{_fmt_optional_int(row.get('wrong_to_correct'))} | "
+                f"{_fmt_optional_int(row.get('correct_to_wrong'))} | "
+                f"{net_cell} | {acc_cell} |"
+            )
+        lines.append('')
+    return lines
+
+
+def format_ranking_correlation_markdown(ranking_rows: list[dict], *, complete: bool = True) -> str:
+    if not ranking_rows:
+        return '# 多选择方案全视图排序一致性对比\n\n暂无排序相关性记录。\n'
+    lines = [
+        '# 多选择方案全视图排序一致性对比（与 `low_entropy` 对比）',
+        '',
+        f"- **运行状态**：{'已完成' if complete else '进行中'}（共 **{len(ranking_rows)}** 条筛选方案记录）",
+        '',
+        *_render_ranking_correlation_table(ranking_rows),
+    ]
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def format_average_ranking_correlation_markdown(averages: list[dict], *, complete: bool = True) -> str:
+    if not averages:
+        return '# 跨 Seed 多选择方案全视图排序一致性汇总\n\n暂无已完成全部配置 seed 的组合。\n'
+    lines = [
+        '# 跨 Seed 多选择方案全视图排序一致性汇总（与 `low_entropy` 对比）',
+        '',
+        f"- **运行状态**：{'已完成' if complete else '进行中（仅展示已完成全部配置 seed 的筛选方案）'}（共 **{len(averages)}** 条组合）",
+        '',
+        '| 数据集 | 模型 | seeds | views | τ | n | 筛选条件 | 对比基准 | Kendall\'s Tau 跨 Seed 均值 | Tau Seed SD | Spearman\'s Rho 跨 Seed 均值 | Rho Seed SD |',
+        '| --- | --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |',
+    ]
+    for r in averages:
+        views_str = 'n/a' if r.get('views') is None else str(r['views'])
+        kt_m = 'n/a' if r['kendall_tau_mean_across_seeds'] is None else f"{r['kendall_tau_mean_across_seeds']:+.4f}"
+        kt_s = 'n/a' if r['kendall_tau_seed_std'] is None else f"{r['kendall_tau_seed_std']:.4f}"
+        sr_m = 'n/a' if r['spearman_rho_mean_across_seeds'] is None else f"{r['spearman_rho_mean_across_seeds']:+.4f}"
+        sr_s = 'n/a' if r['spearman_rho_seed_std'] is None else f"{r['spearman_rho_seed_std']:.4f}"
+        lines.append(
+            f"| {r['dataset']} | {r['model']} | {r['seeds']} | {views_str} | {r['tau']:g} | {r['n']} | "
+            f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | {kt_m} | {kt_s} | {sr_m} | {sr_s} |"
+        )
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def format_selection_summary_markdown(selection_rows: list[dict], ranking_rows: list[dict] | None = None,
+                                      *, complete: bool = True, planned_total: int | None = None) -> str:
+    ordered = sorted(selection_rows, key=_accuracy_sort_key)
+    if not ordered:
+        return '# 不同样本选择方式效果与排序一致性汇总\n\n暂无已完成任务。\n'
+    if planned_total is not None:
+        status = (
+            f'已完成（**{len(ordered)} / {planned_total}** 个任务）'
+            if complete and len(ordered) == planned_total
+            else f'进行中（已完成 **{len(ordered)} / {planned_total}** 个任务；实时更新）'
+        )
+    else:
+        status = f"{'已完成' if complete else '部分已完成'}（共 **{len(ordered)}** 个任务）"
+    lines = [
+        '# 不同样本选择方式效果与排序一致性汇总',
+        '',
+        f'- **运行状态**：{status}',
+        '',
+    ]
+    sec_num = 1
+    if ranking_rows:
+        lines += [
+            f'## {sec_num}. 多选择方案全视图排序一致性对比（与 `low_entropy` 对比）',
+            '',
+            *_render_ranking_correlation_table(ranking_rows),
+        ]
+        sec_num += 1
+    lines += [
+        f'## {sec_num}. 按 Loss 分组的不同样本选择方式效果对比',
+        '',
+        *_render_selection_effect_tables(ordered, heading_prefix=f'### {sec_num}.'),
+    ]
+    sec_num += 1
+    lines += [
+        f'## {sec_num}. 全部已完成任务选择方式指标总表',
+        '',
+        '| 数据集 | 模型 | seed | n | 视图规模 | Loss 公式 | 筛选条件 | 选中视图平均熵 $H_{\\text{sel}}$ | 选中视图平均 Energy $E_{\\text{sel}}$ | 选中视图平均 $\\Delta E_{\\text{sel}}$ | 纠错数 (W→C) | 误伤数 (C→W) | 净增样本 | TPT 准确率 (%) |',
+        '| --- | --- | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ]
+    global_best = max(r['tpt_top1'] for r in ordered)
+    for row in ordered:
+        best = math.isclose(row['tpt_top1'], global_best, rel_tol=0.0, abs_tol=1e-12)
+        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        acc_str = _bold_if(f"{row['tpt_top1']*100:.2f}%{' ★' if best else ''}", best)
+        lines.append(
+            f"| {row['dataset']} | {row['model']} | {row['seed']} | {row['n']} | "
+            f"{_selection_display(row.get('selection_key'), row.get('selection_count'))} | {formula} | "
+            f"`{row['selection_criterion']}` | {_fmt_optional_float(row.get('selected_entropy_mean'))} | "
+            f"{_fmt_optional_float(row.get('selected_energy_mean'))} | "
+            f"{_fmt_optional_float(row.get('selected_delta_energy_mean'))} | "
+            f"{_fmt_optional_int(row.get('wrong_to_correct'))} | {_fmt_optional_int(row.get('correct_to_wrong'))} | "
+            f"{_fmt_optional_int(row.get('net_correct_gain'), signed=True)} | {acc_str} |"
+        )
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def format_average_selection_summary_markdown(averages: list[dict], avg_ranking_rows: list[dict] | None = None,
+                                              *, complete: bool = True) -> str:
+    ordered = sorted(averages, key=_accuracy_sort_key)
+    if not ordered:
+        return '# 跨 Seed 不同样本选择方式效果汇总\n\n暂无已完成全部配置 seed 的组合。\n'
+    lines = [
+        '# 跨 Seed 不同样本选择方式效果汇总',
+        '',
+        f"- **运行状态**：{'已完成' if complete else '进行中（仅展示已完成全部配置 seed 的方法）'}（共 **{len(ordered)}** 个方法组合）",
+        '',
+    ]
+    if avg_ranking_rows:
+        lines += [
+            '## 1. 跨 Seed 全视图排序一致性对比（与 `low_entropy` 对比）',
+            '',
+            '| 数据集 | 模型 | seeds | views | τ | n | 筛选条件 | 对比基准 | Kendall\'s Tau 均值 | Spearman\'s Rho 均值 |',
+            '| --- | --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: |',
+        ]
+        for r in avg_ranking_rows:
+            views_str = 'n/a' if r.get('views') is None else str(r['views'])
+            kt_m = 'n/a' if r['kendall_tau_mean_across_seeds'] is None else f"{r['kendall_tau_mean_across_seeds']:+.4f}"
+            sr_m = 'n/a' if r['spearman_rho_mean_across_seeds'] is None else f"{r['spearman_rho_mean_across_seeds']:+.4f}"
+            lines.append(
+                f"| {r['dataset']} | {r['model']} | {r['seeds']} | {views_str} | {r['tau']:g} | {r['n']} | "
+                f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | {kt_m} | {sr_m} |"
+            )
+        lines.append('')
+    lines += [
+        '## 2. 跨 Seed 选择方式效果对比总表' if avg_ranking_rows else '## 1. 跨 Seed 选择方式效果对比总表',
+        '',
+        '| 数据集 | 模型 | seeds | n | 视图规模 | Loss 公式 | 筛选条件 | 选中视图平均熵 $H_{\\text{sel}}$ | 选中视图平均 Energy $E_{\\text{sel}}$ | 选中视图平均 $\\Delta E_{\\text{sel}}$ | 平均纠错数 (W→C) | 平均误伤数 (C→W) | 平均净增样本 | TPT 准确率均值 (%) |',
+        '| --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ]
+    global_best = max(r['tpt_top1_mean'] for r in ordered)
+    for row in ordered:
+        best = math.isclose(row['tpt_top1_mean'], global_best, rel_tol=0.0, abs_tol=1e-12)
+        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        acc_str = _bold_if(f"{row['tpt_top1_mean']*100:.2f}%{' ★' if best else ''}", best)
+        net_val = row.get('net_correct_gain_mean')
+        net_str = 'n/a' if net_val is None else f'{net_val:+.1f}'
+        w2c_val = row.get('wrong_to_correct_mean')
+        c2w_val = row.get('correct_to_wrong_mean')
+        lines.append(
+            f"| {row['dataset']} | {row['model']} | {row['seeds']} | {row['n']} | "
+            f"{_selection_display(row.get('selection_key'), row.get('selection_count'))} | {formula} | "
+            f"`{row['selection_criterion']}` | {_fmt_optional_float(row.get('selected_entropy_mean_mean'))} | "
+            f"{_fmt_optional_float(row.get('selected_energy_mean_mean'))} | "
+            f"{_fmt_optional_float(row.get('selected_delta_energy_mean_mean'))} | "
+            f"{'n/a' if w2c_val is None else f'{w2c_val:.1f}'} | {'n/a' if c2w_val is None else f'{c2w_val:.1f}'} | "
+            f"{net_str} | {acc_str} |"
+        )
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned_total: int | None = None,
+                             selection_rows: list[dict] | None = None,
+                             ranking_rows: list[dict] | None = None) -> str:
     """Render live-updated Markdown with overall table, categorized sub-tables, and bolded best accuracies."""
     ordered = sorted(rows, key=_accuracy_sort_key)
     if not ordered:
@@ -577,7 +1124,33 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         '| 数据集 | 模型 | seed | LR | τ | n | 视图规模 | 筛选凭据 | loss_function | λ | 公式 | 样本数 | Zero-Shot (%) | TPT Top-1 (%) | 较 Zero-Shot (pp) |',
         '| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |',
     ]
+    overall_display_rows: list[tuple[str, dict]] = []
+    invariant_buckets: dict[tuple, list[dict]] = {}
     for row in ordered:
+        if is_n_invariant_task(row):
+            inv_key = (
+                row['dataset'], row['model'], row['seed'], row['learning_rate'], row['tau'],
+                row.get('selection_key') or 'default', row.get('selection_count'),
+                row['selection_criterion'], row['loss_function'], row['lambda_weight'],
+                row['samples'], round(float(row['zero_shot_top1']), 12), round(float(row['tpt_top1']), 12),
+            )
+            if inv_key not in invariant_buckets:
+                bucket = [row]
+                invariant_buckets[inv_key] = bucket
+                overall_display_rows.append(('__invariant__', inv_key))
+            else:
+                invariant_buckets[inv_key].append(row)
+        else:
+            overall_display_rows.append((str(row['n']), row))
+
+    for tag, payload in overall_display_rows:
+        if tag == '__invariant__':
+            bucket = invariant_buckets[payload]
+            row = bucket[0]
+            n_list = sorted({int(r['n']) for r in bucket})
+            n_str = ','.join(str(v) for v in n_list) if len(n_list) > 1 else str(n_list[0])
+        else:
+            n_str, row = tag, payload
         best = is_global_best(row['tpt_top1'])
         lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
         formula = _formula_label(row['loss_function'], row['lambda_weight'])
@@ -585,7 +1158,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         gain_str = f"{row['top1_gain']*100:+.2f}"
         lines.append(
             f"| {row['dataset']} | {row['model']} | {row['seed']} | {row['learning_rate']:g} | {row['tau']:g} | "
-            f"{row['n']} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
+            f"{n_str} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
             f"`{row['selection_criterion']}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
             f"{_bold_if(formula, best)} | {row['samples']} | {row['zero_shot_top1']*100:.2f}% | "
             f"{_bold_if(acc_str, best)} | {_bold_if(gain_str, best)} |"
@@ -675,6 +1248,25 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
                 f"**{row_best*100:.2f}%{best_star}** | {', '.join(f'`{c}`' for c in best_criteria)} |"
             )
         lines.append('')
+
+    has_sel_diag = bool(selection_rows) and any(
+        r.get('selected_entropy_mean') is not None or r.get('wrong_to_correct') is not None
+        for r in selection_rows
+    )
+    next_sec = 5
+    if has_sel_diag:
+        lines += [
+            f'## {next_sec}. 不同样本选择方式效果对比（$H_{{\\text{{sel}}}}$ / $E_{{\\text{{sel}}}}$ / $\\Delta E_{{\\text{{sel}}}}$ / 纠错与误伤 / TPT 准确率）',
+            '',
+            *_render_selection_effect_tables(selection_rows, heading_prefix=f'### {next_sec}.'),
+        ]
+        next_sec += 1
+    if ranking_rows:
+        lines += [
+            f'## {next_sec}. 多选择方案全视图排序一致性对比（与 `low_entropy` 对比）',
+            '',
+            *_render_ranking_correlation_table(ranking_rows),
+        ]
 
     return '\n'.join(lines).rstrip() + '\n'
 
@@ -769,32 +1361,134 @@ def _write_accuracy_export(directory: Path, name: str, rows: list[dict], markdow
     shared.atomic_write_text(artifact_path(directory / (name + '.md')), markdown_text)
 
 
+def _average_ranking_rows(ranking_rows: list[dict], seeds: list[int], *, complete: bool = True) -> list[dict]:
+    if not ranking_rows:
+        return []
+    criteria_order = list(SELECTION_CRITERIA)
+    keys = ('dataset', 'model', 'views', 'tau', 'n', 'selection_criterion', 'reference_criterion')
+    grouped = defaultdict(list)
+    for r in ranking_rows:
+        grouped[tuple(r[k] for k in keys)].append(r)
+    output = []
+    for identity, group in grouped.items():
+        actual_seeds = [r['seed'] for r in group]
+        if len(actual_seeds) != len(set(actual_seeds)):
+            raise ValueError('Duplicate seed in selection ranking correlation summary')
+        if set(actual_seeds) != set(seeds):
+            continue
+        group.sort(key=lambda r: seeds.index(r['seed']))
+        item = {
+            **dict(zip(keys, identity)),
+            'seeds': seeds,
+            'seed_count': len(seeds),
+            'samples_per_seed': [r['samples'] for r in group],
+            'valid_samples_per_seed': [r['valid_samples'] for r in group],
+        }
+        for field, out_mean, out_std in (
+            ('kendall_tau_mean', 'kendall_tau_mean_across_seeds', 'kendall_tau_seed_std'),
+            ('spearman_rho_mean', 'spearman_rho_mean_across_seeds', 'spearman_rho_seed_std'),
+        ):
+            vals = [r[field] for r in group if r[field] is not None]
+            item[out_mean] = statistics.mean(vals) if vals else None
+            item[out_std] = statistics.stdev(vals) if len(vals) > 1 else None
+        output.append(item)
+    return sorted(
+        output,
+        key=lambda r: (
+            str(r['dataset']), str(r['model']), float(r['tau']), int(r['n']), int(r['views'] or 0),
+            criteria_order.index(r['selection_criterion']) if r['selection_criterion'] in criteria_order else len(criteria_order),
+            r['selection_criterion'],
+        ),
+    )
+
+
 def write_accuracy_summaries(root, results, seeds, *, complete=True, planned_total=None):
     rows = sorted((accuracy_row(result) for result in results), key=_accuracy_sort_key)
     if not rows:
         return
+    sel_rows = sorted((selection_summary_row(result) for result in results), key=_accuracy_sort_key)
+    has_sel_diag = any(
+        r.get('selected_entropy_mean') is not None or r.get('wrong_to_correct') is not None
+        for r in sel_rows
+    )
+    rank_rows = ranking_correlation_rows(results)
+
     by_dataset_seed = defaultdict(list)
+    sel_by_dataset_seed = defaultdict(list)
+    rank_by_dataset_seed = defaultdict(list)
     for row in rows:
         by_dataset_seed[(row['dataset'], row['seed'])].append(row)
+    for row in sel_rows:
+        sel_by_dataset_seed[(row['dataset'], row['seed'])].append(row)
+    for row in rank_rows:
+        rank_by_dataset_seed[(row['dataset'], row['seed'])].append(row)
+
     for (dataset, seed), subset in by_dataset_seed.items():
+        ds_scope = root / 'summary' / 'by_dataset' / dataset / f'seed_{seed}'
+        sel_sub = sel_by_dataset_seed[(dataset, seed)]
+        rank_sub = rank_by_dataset_seed.get((dataset, seed), [])
         _write_accuracy_export(
-            root / 'summary' / 'by_dataset' / dataset / f'seed_{seed}',
+            ds_scope,
             'accuracy_results',
             subset,
-            format_accuracy_markdown(subset, complete=complete),
+            format_accuracy_markdown(
+                subset, complete=complete,
+                selection_rows=sel_sub if has_sel_diag else None,
+                ranking_rows=rank_sub or None,
+            ),
         )
+        if has_sel_diag:
+            _write_accuracy_export(
+                ds_scope,
+                'selection_summary',
+                sel_sub,
+                format_selection_summary_markdown(sel_sub, rank_sub or None, complete=complete),
+            )
+        if rank_sub:
+            _write_accuracy_export(
+                ds_scope,
+                'selection_ranking_correlation',
+                rank_sub,
+                format_ranking_correlation_markdown(rank_sub, complete=complete),
+            )
+
     _write_accuracy_export(
         root / 'summary',
         'accuracy_results',
         rows,
-        format_accuracy_markdown(rows, complete=complete, planned_total=planned_total),
+        format_accuracy_markdown(
+            rows, complete=complete, planned_total=planned_total,
+            selection_rows=sel_rows if has_sel_diag else None,
+            ranking_rows=rank_rows or None,
+        ),
     )
+    if has_sel_diag:
+        _write_accuracy_export(
+            root / 'summary',
+            'selection_summary',
+            sel_rows,
+            format_selection_summary_markdown(
+                sel_rows, rank_rows or None, complete=complete, planned_total=planned_total,
+            ),
+        )
+    if rank_rows:
+        _write_accuracy_export(
+            root / 'summary',
+            'selection_ranking_correlation',
+            rank_rows,
+            format_ranking_correlation_markdown(rank_rows, complete=complete),
+        )
 
     keys = ('model', 'dataset', 'learning_rate', 'tau', 'n', *IDENTITY_FIELDS)
     groups = {}
     for row in rows:
         groups.setdefault(tuple(row[k] for k in keys), []).append(row)
+    sel_groups = {}
+    for row in sel_rows:
+        sel_groups.setdefault(tuple(row[k] for k in keys), []).append(row)
+
     averages = []
+    sel_averages = []
     for identity, group in groups.items():
         actual_seeds = [r['seed'] for r in group]
         if len(actual_seeds) != len(set(actual_seeds)):
@@ -811,13 +1505,45 @@ def write_accuracy_summaries(root, results, seeds, *, complete=True, planned_tot
             average[metric + '_mean'] = statistics.mean(values)
             average[metric + '_seed_std'] = statistics.stdev(values) if len(values) > 1 else None
         averages.append(average)
+
+        if has_sel_diag:
+            s_group = sorted(sel_groups[identity], key=lambda row: seeds.index(row['seed']))
+            s_avg = {**dict(zip(keys, identity)), 'seeds': seeds, 'seed_count': len(seeds),
+                     'samples_per_seed': [r['samples'] for r in s_group]}
+            for metric in (
+                'zero_shot_top1', 'selected_entropy_mean', 'selected_energy_mean',
+                'selected_delta_energy_mean', 'wrong_to_correct', 'correct_to_wrong',
+                'net_correct_gain', 'tpt_top1', 'top1_gain',
+            ):
+                vals = [r[metric] for r in s_group if r.get(metric) is not None]
+                s_avg[metric + '_mean'] = statistics.mean(vals) if len(vals) == len(s_group) else None
+                s_avg[metric + '_seed_std'] = statistics.stdev(vals) if len(vals) == len(s_group) and len(vals) > 1 else None
+            sel_averages.append(s_avg)
+
     averages.sort(key=_accuracy_sort_key)
+    sel_averages.sort(key=_accuracy_sort_key)
+    avg_rank_rows = _average_ranking_rows(rank_rows, seeds, complete=complete)
+
     if complete or averages:
         _write_accuracy_export(
             root / 'summary',
             'average_accuracy_results',
             averages,
             format_average_accuracy_markdown(averages, complete=complete),
+        )
+    if has_sel_diag and (complete or sel_averages):
+        _write_accuracy_export(
+            root / 'summary',
+            'average_selection_summary',
+            sel_averages,
+            format_average_selection_summary_markdown(sel_averages, avg_rank_rows or None, complete=complete),
+        )
+    if avg_rank_rows:
+        _write_accuracy_export(
+            root / 'summary',
+            'average_selection_ranking_correlation',
+            avg_rank_rows,
+            format_average_ranking_correlation_markdown(avg_rank_rows, complete=complete),
         )
 
 
@@ -867,13 +1593,22 @@ def main(argv=None):
     try:
         specs = build_tasks(args)
         shared.atomic_write_json(artifact_path(args.output_root / 'task_plan.json'), specs)
-        print(f'[INFO] Scheduling {len(specs)} loss-function tasks across {len(args.devices)} devices', flush=True)
+        exec_groups = base.group_specs_for_execution(args, specs, coalesce_key_fn=n_invariant_coalesce_key)
+        if len(exec_groups) < len(specs):
+            print(
+                f'[INFO] Scheduling {len(exec_groups)} GPU runs across {len(args.devices)} devices '
+                f'({len(specs)} task outputs; coalesced {len(specs) - len(exec_groups)} n-invariant tasks across n={args.n})',
+                flush=True,
+            )
+        else:
+            print(f'[INFO] Scheduling {len(specs)} loss-function tasks across {len(args.devices)} devices', flush=True)
         results = base.run_tasks(
             args,
             specs,
             entrypoint=Path(__file__),
             summary_writer=write_summaries,
             result_writer=partial(write_accuracy_summaries, planned_total=len(specs)),
+            coalesce_key_fn=n_invariant_coalesce_key,
         )
         write_accuracy_summaries(args.output_root, results, args.seeds, complete=True, planned_total=len(specs))
         partition_summaries(args.output_root)

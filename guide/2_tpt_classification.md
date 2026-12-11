@@ -25,17 +25,17 @@ ImageNet-A 与 ImageNet-R 分别在各自 200 个候选类别上预测，ImageNe
 | `class_index`、`class_names` | ImageNet 1000 类编号/WNID 映射、prompt 类别名称文件 |
 | `output_root`、`idea` | 基础输出目录；`idea` 非空时追加 `idea_<name>/`，每次运行新建 `run_<id>/` |
 | `datasets`、`models`、`seeds` | 数据集（`imagenetv2`、`imagenet-a`、`imagenet-r`、`imagenet-sketch`）、模型（`RN50`、`ViT-B/16`）与无重复整数随机种子列表 |
-| `devices`、`num_workers` | 调度设备列表（启动前校验全部设备可用，每卡同时运行 1 个任务）与每任务 DataLoader worker 数 |
+| `devices`、`workers_per_gpu`、`num_workers` | 调度设备列表（启动前校验全部设备可用）、单张 GPU 并发任务槽位数（默认 `1`，大显存卡如 49G/96G 可设 `--workers-per-gpu 2`～`3`）与每任务 DataLoader worker 数（进程入口默认限制单进程 OpenMP 线程以避免多进程抢核） |
 | `views` | 总视图数（含标准原图视图；`augment: true` 时至少为 `2`，否则至少为 `1`） |
 | `selection_fraction`、`selection_fractions`、`fraction_options` | 按比例筛选最低熵视图。YAML 可设单值 `selection_fraction`（未设 `fraction_options` 时自动转为单元素列表）或 `selection_fractions: true` 配合 `fraction_options`；CLI `--selection-fraction <f>` 或 `--selection-fractions <f1> ...` 自动切为比例模式。实际选择 `max(1, int(views × fraction))` 个视图，要求 `0 < fraction ≤ 1` 且 `int(views × fraction) ≥ 1` |
 | `selection_counts`、`count_options` | 按数量筛选最低熵视图，与 `selection_fractions` 必须恰有一个为 `true`；CLI `--selection-counts <c1> ...` 自动切为数量模式 |
-| `augment`、`only_origin` | 是否生成随机增强视图、是否在 `augment: true` 时额外加入仅用标准原图更新的对照任务。CLI `--augment` / `--no-augment` 会同步设置 `only_origin = not augment`（即 `--no-augment` 同时令 `augment=False, only_origin=True`） |
+| `augment`、`only_origin`、`gpu_augment` | 是否生成随机增强视图、是否在 `augment: true` 时额外加入仅用标准原图更新的对照任务、是否启用 GPU `torchvision.transforms.v2` 多视图增强（CLI `--gpu-augment` / `--no-gpu-augment`，默认 `false` 走原版 CPU PIL 路径以严格对齐历史随机流；同一组对比实验内请保持同一设置） |
 | `top_k` | 记录 Top-1 至 Top-k（正整数；固定字段 Top-1/Top-5 始终保留） |
-| `tta_steps` / `tta_step_options` | 单个更新步数 / 无重复正整数步数列表；YAML 与 CLI（`--tta-steps` / `--tta-step-options`）均二选一 |
+| `tta_steps` / `tta_step_options` | 单个更新步数 / 无重复正整数步数列表；YAML 与 CLI（`--tta-steps` / `--tta-step-options`）均二选一。当配置多个步数时，单次任务会自动合并为一条 `max(steps)` 轨迹并在各目标步数记录原图指标 |
 | `learning_rate` / `learning_rates` | 单个 AdamW 学习率 / 无重复有限正数列表；YAML 与 CLI（`--learning-rate` / `--learning-rates`）均二选一 |
 | `weight_decay` | AdamW 权重衰减系数（有限非负数，默认 `0.01`，`0.0` 表示关闭） |
 | `prompt_init` | context 初始化文本（非空字符串或无重复非空字符串列表）；下划线转为空格，分词词数决定 context token 数。CLI `--prompt-init`（单条）与 `--prompt-inits`（多条列表）互斥 |
-| `resolution`、`print_frequency`、`log_file`、`limit` | 模型输入分辨率（默认 `224`）、进度日志间隔、带时间戳日志基础名、每任务样本上限（`null` 表示全量） |
+| `resolution`、`print_frequency`、`log_file`、`limit`、`subset_ratio` | 模型输入分辨率（默认 `224`）、进度日志间隔、带时间戳日志基础名、前 N 张样本截断（仅用于 smoke test）、按类别均匀抽样快筛比例 `subset_ratio`（`(0, 1]`，与 `limit` 互斥；`< 1.0` 时自动追加 `_subset<比例>` 隔离输出目录） |
 | `plot.enabled`、`plot.kind`、`plot.config` | 是否在评测后自动绘图（CLI `--plot` / `--no-plot`）、绘图类型（`auto` 自动识别、`ablation` 一维消融图或 `lr_steps` 二维联合图，CLI `--plot-kind`）、绘图配置路径（CLI `--plot-config`） |
 
 任务按 `models × datasets × prompt_init × 筛选设置 × learning_rate × tta_steps × seeds` 展开（`augment: true` 且 `only_origin: true` 时，再按 `models × datasets × prompt_init × learning_rate × tta_steps × seeds` 追加原图任务），按 `devices` 顺序轮询进入各卡串行队列，单个任务不跨卡拆分。可消融参数清单与 `only_origin` 细则见 [TPT 超参数消融](3_tpt_ablations.md#2-可消融参数清单与协议约束)。

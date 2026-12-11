@@ -39,21 +39,35 @@ from evaluate_tpt import (
     accumulate_topk_correct,
     average_entropy,
     candidate_class_indices,
+    forward_selected_views,
     initialize_progress_lock,
     load_class_index,
     load_class_names,
     set_seed,
 )
+from runtime_optimizations import (
+    GPUViewAugmenter,
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    dataloader_worker_init,
+    expand_device_slots,
+    stratified_subset_indices,
+    unpack_views_batch,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
+
+configure_cpu_threads(2)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_KEYS = {
     "data_root", "class_index", "class_names", "model_root", "output_root",
-    "idea", "run_name", "datasets", "models", "devices", "seeds", "num_workers",
-    "views", "selection_fractions", "fraction_options", "selection_counts",
+    "idea", "run_name", "datasets", "models", "devices", "workers_per_gpu", "seeds", "num_workers",
+    "views", "gpu_augment", "selection_fractions", "fraction_options", "selection_counts",
     "count_options", "top_k", "tta_steps", "tta_step_options",
     "candidate_lrs", "weight_decay", "prompt_init", "resolution", "print_frequency",
-    "limit", "log_file", "plot",
+    "limit", "subset_ratio", "log_file", "plot",
 }
 DEFAULTS: dict[str, Any] = {
     "data_root": "data/raw",
@@ -66,9 +80,11 @@ DEFAULTS: dict[str, Any] = {
     "datasets": list(DATASET_NAMES),
     "models": ["RN50", "ViT-B/16"],
     "devices": ["cuda:0"] if torch.cuda.is_available() else ["cpu"],
+    "workers_per_gpu": 1,
     "seeds": [11, 42, 123],
     "num_workers": min(4, os.cpu_count() or 1),
     "views": 64,
+    "gpu_augment": False,
     "selection_fractions": False,
     "fraction_options": [0.1],
     "selection_counts": True,
@@ -82,6 +98,7 @@ DEFAULTS: dict[str, Any] = {
     "resolution": 224,
     "print_frequency": 100,
     "limit": None,
+    "subset_ratio": None,
     "log_file": "run.log",
     "plot": {
         "enabled": True,
@@ -227,9 +244,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--devices", nargs="+")
+    parser.add_argument("--workers-per-gpu", type=int)
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--views", type=int)
+    parser.add_argument("--gpu-augment", action=argparse.BooleanOptionalAction, default=None)
     selection_group = parser.add_mutually_exclusive_group()
     selection_group.add_argument("--selection-fractions", type=float, nargs="+")
     selection_group.add_argument("--selection-counts", type=int, nargs="+")
@@ -243,6 +262,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--print-frequency", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--subset-ratio", type=float)
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
     cli = parser.parse_args(argv)
 
@@ -254,9 +274,9 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     values = {**DEFAULTS, **config}
     for key in (
         "data_root", "class_index", "class_names", "model_root", "output_root", "idea",
-        "run_name", "datasets", "models", "devices", "seeds", "num_workers", "views",
-        "top_k", "weight_decay", "prompt_init", "resolution",
-        "print_frequency", "limit", "candidate_lrs",
+        "run_name", "datasets", "models", "devices", "workers_per_gpu", "seeds", "num_workers", "views",
+        "gpu_augment", "top_k", "weight_decay", "prompt_init", "resolution",
+        "print_frequency", "limit", "subset_ratio", "candidate_lrs",
     ):
         value = getattr(cli, key, None)
         if value is not None:
@@ -314,11 +334,16 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     values["selection_specs"] = resolve_view_selections(values)
     if not isinstance(values["num_workers"], int) or values["num_workers"] < 0:
         raise SystemExit("num_workers must be a non-negative integer")
+    values["workers_per_gpu"] = validate_workers_per_gpu(values["workers_per_gpu"])
+    if not isinstance(values["gpu_augment"], bool):
+        raise SystemExit("gpu_augment must be true or false")
     if values["limit"] is not None and (
         not isinstance(values["limit"], int) or isinstance(values["limit"], bool) or
         values["limit"] < 1
     ):
         raise SystemExit("limit must be a positive integer or null")
+    values["subset_ratio"] = validate_subset_and_limit(values["subset_ratio"], values["limit"])
+    values["idea"] = apply_subset_idea_guard(values["idea"], values["subset_ratio"])
 
     steps = values["tta_step_options"]
     if steps is None:
@@ -551,7 +576,6 @@ def select_one_step_lr(
             )
     gradient = gradient.detach().clone()
     epsilon = float(optimizer.defaults["eps"])
-    selected_views = views[selected_indices]
 
     entropies: list[float] = []
     contexts: list[torch.Tensor] = []
@@ -563,7 +587,7 @@ def select_one_step_lr(
         with torch.no_grad():
             model.prompt_learner.ctx.copy_(candidate)
             with autocast_context(device):
-                entropy = average_entropy(model(selected_views))
+                entropy = average_entropy(forward_selected_views(model, views, selected_indices))
         if not torch.isfinite(entropy):
             raise RuntimeError(f"Non-finite entropy for learning rate {learning_rate:g}")
         entropies.append(float(entropy.item()))
@@ -601,12 +625,20 @@ def adamw_step_with_amp_recovery(
     optimizer,
     scaler,
     device: torch.device,
+    *,
+    full_views: torch.Tensor | None = None,
+    selected_indices: torch.Tensor | None = None,
 ) -> int:
     """Execute one real AdamW step, lowering the AMP scale after overflow."""
     retries = 0
     while True:
         with autocast_context(device):
-            loss = average_entropy(model(selected_views))
+            step_logits = (
+                forward_selected_views(model, full_views, selected_indices)
+                if full_views is not None and selected_indices is not None
+                else model(selected_views)
+            )
+            loss = average_entropy(step_logits)
         if not torch.isfinite(loss):
             raise RuntimeError("Non-finite entropy during multi-step LR selection")
         optimizer.zero_grad(set_to_none=True)
@@ -658,11 +690,12 @@ def select_multi_step_lr(
             scaler = make_scaler(device)
             for _ in range(tta_steps):
                 total_amp_retries += adamw_step_with_amp_recovery(
-                    model, selected_views, optimizer, scaler, device
+                    model, selected_views, optimizer, scaler, device,
+                    full_views=views, selected_indices=selected_indices,
                 )
             candidate_amp_scales.append(float(scaler.get_scale()))
         with torch.no_grad(), autocast_context(device):
-            final_entropy = average_entropy(model(selected_views))
+            final_entropy = average_entropy(forward_selected_views(model, views, selected_indices))
         if not torch.isfinite(final_entropy):
             raise RuntimeError(f"Non-finite entropy for learning rate {learning_rate:g}")
         entropies.append(float(final_entropy.item()))
@@ -758,6 +791,7 @@ def evaluate_task(
     progress_position: int,
     seed_root: str,
 ) -> dict[str, Any]:
+    configure_cpu_threads(2)
     args = argparse.Namespace(**serialized_args)
     device = torch.device(device_name)
     if device.type == "cuda":
@@ -779,15 +813,22 @@ def evaluate_task(
 
     class_index = load_class_index(Path(args.class_index))
     all_names = load_class_names(Path(args.class_names))
-    transform = TPTTransform(args.resolution, args.views, True)
+    use_gpu_augment = bool(getattr(args, "gpu_augment", False) and args.views > 1)
+    transform = TPTTransform(args.resolution, args.views, True, gpu_augment=use_gpu_augment)
+    gpu_augmenter = GPUViewAugmenter(args.resolution, args.views) if use_gpu_augment else None
     full_dataset = IdentifiedVariantDataset(
         Path(args.data_root) / dataset_name, dataset_name, class_index, transform
     )
     candidate_indices = candidate_class_indices(full_dataset, dataset_name)
     candidate_names = [all_names[index] for index in candidate_indices]
     dataset: Dataset = full_dataset
+    subset_ratio = getattr(args, "subset_ratio", None)
     if args.limit is not None:
         dataset = Subset(full_dataset, range(min(args.limit, len(full_dataset))))
+    elif subset_ratio is not None and subset_ratio < 1.0 and hasattr(full_dataset, "samples"):
+        sub_indices = stratified_subset_indices(full_dataset.samples, subset_ratio, seed)
+        if sub_indices is not None:
+            dataset = Subset(full_dataset, sub_indices)
 
     checkpoint = Path(args.model_root) / MODEL_FILES[model_name]
     if not checkpoint.is_file():
@@ -807,6 +848,7 @@ def evaluate_task(
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda",
         "persistent_workers": args.num_workers > 0,
+        "worker_init_fn": dataloader_worker_init if args.num_workers > 0 else None,
         "generator": generator,
     }
     if args.num_workers > 0:
@@ -837,7 +879,7 @@ def evaluate_task(
     )
     with writable(incremental_path).open("w", encoding="utf-8", buffering=1) as incremental_stream:
         for view_list, labels, sample_ids in progress:
-            views = torch.cat(view_list, dim=0).to(device, non_blocking=True)
+            views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
             labels = labels.to(device, non_blocking=True)
             sample_id = sample_ids[0]
             with torch.no_grad():
@@ -1390,7 +1432,8 @@ def main(argv: list[str] | None = None) -> None:
         * len(args.tta_step_values)
     )
     total_job_count = job_count_per_seed * len(args.seeds)
-    devices = args.devices[:min(len(args.devices), total_job_count)]
+    slot_devices = expand_device_slots(args.devices, getattr(args, "workers_per_gpu", 1))
+    devices = slot_devices[:min(len(slot_devices), total_job_count)]
     print(
         f"[INFO] data-wise LR TPT: {total_job_count} tasks "
         f"({len(args.seeds)} seeds, {job_count_per_seed} tasks/seed), "

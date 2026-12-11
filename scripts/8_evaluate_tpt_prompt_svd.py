@@ -39,6 +39,9 @@ from evaluate_tpt import (
 )
 
 _shared = importlib.import_module("4_evaluate_datawise_lr_tpt")
+from runtime_optimizations import configure_cpu_threads, dataloader_worker_init, unpack_views_batch
+
+configure_cpu_threads(2)
 IdentifiedVariantDataset = _shared.IdentifiedVariantDataset
 atomic_write_json = _shared.atomic_write_json
 atomic_write_text = _shared.atomic_write_text
@@ -392,7 +395,7 @@ def evaluate_task(serialized: dict, model_name: str, dataset_name: str,
                 optimizer = torch.optim.AdamW([model.prompt_learner.ctx], lr=args.learning_rate,
                                               weight_decay=args.weight_decay)
                 scaler = _shared.make_scaler(device)
-                views = torch.cat(view_list).to(device, non_blocking=True)
+                views = unpack_views_batch(view_list, device)
                 initial_logits = tune_prompt(model, views, optimizer, scaler, args.selection_fraction, args.tta_steps, device)
                 # Score the same canonical center crop before and after adaptation.
                 with torch.no_grad(), _shared.autocast_context(device):

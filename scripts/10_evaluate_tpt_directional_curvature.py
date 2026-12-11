@@ -41,6 +41,9 @@ from evaluate_tpt import (
 )
 
 _shared = importlib.import_module("6_evaluate_tpt_gradient_alignment")
+from runtime_optimizations import configure_cpu_threads, dataloader_worker_init, unpack_views_batch
+
+configure_cpu_threads(2)
 IdentifiedVariantDataset = _shared.IdentifiedVariantDataset
 atomic_write_json = _shared.atomic_write_json
 atomic_write_text = _shared.atomic_write_text
@@ -51,8 +54,9 @@ PROGRESS_PREFIX = "[CURVATURE_PROGRESS] "
 PROGRESS_FORMAT = "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} | Used {elapsed} | Left {remaining}{postfix}"
 SHORT_CRITERIA = {
     "low_entropy": "low_H",
-    "high_entropy": "high_H",
     "low_energy": "low_E",
+    "high_delta_energy": "high_dE",
+    "high_entropy": "high_H",
     "high_energy": "high_E",
 }
 SHORT_LOSSES = {
@@ -96,7 +100,8 @@ def progress_message(description: str, event: dict) -> str:
 def compact_bar_description(spec: dict, device: str, phase: str, max_width: int | None = None) -> str:
     parts = [device, spec["dataset"], f"s{spec['seed']}"]
     if "n" in spec:
-        parts.append(f"n={spec['n']}")
+        n_vals = [spec["n"], *(s["n"] for s in spec.get("sibling_specs", ()) if isinstance(s, dict) and "n" in s)]
+        parts.append("n=" + ",".join(str(v) for v in n_vals))
     if "views" in spec:
         parts.append(f"v={spec['views']}")
     if "selection_key" in spec:
@@ -521,6 +526,7 @@ def evaluate_task(spec: dict) -> dict:
         raise ValueError(f"{model_name} expects resolution {model.image_encoder.input_resolution}")
     loader_kwargs = dict(batch_size=1, shuffle=False, num_workers=args.num_workers,
                          persistent_workers=args.num_workers > 0, pin_memory=device.type == "cuda",
+                         worker_init_fn=dataloader_worker_init if args.num_workers > 0 else None,
                          generator=torch.Generator().manual_seed(seed))
     if args.num_workers:
         loader_kwargs["multiprocessing_context"] = "spawn"
@@ -530,7 +536,7 @@ def evaluate_task(spec: dict) -> dict:
     report_progress(0, len(dataset), started, "computing")
     with (writable(artifact_path(task_root / "sample_curvatures.jsonl"))).open("w", encoding="utf-8", buffering=1) as stream:
         for index, (view_list, labels, sample_ids) in enumerate(loader):
-            views = torch.cat(view_list).to(device=device, dtype=model.clip_dtype)
+            views = unpack_views_batch(view_list, device, dtype=model.clip_dtype)
             true_label = int(labels.item())
             local_target = global_to_local[true_label]
             with torch.no_grad():

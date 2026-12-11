@@ -46,10 +46,13 @@ $$\text{总任务数} = |\text{models}| \times |\text{datasets}| \times |\text{p
 - **`weight_decay`**：AdamW 权重衰减系数（`≥ 0`，默认 `0.01`，`0.0` 关闭衰减；CLI `--weight-decay`）。
 - **`class_names` 与 `resolution`**：提示词类别词表 JSON（CLI `--class-names`）与图像输入分辨率（默认 `224`，CLI `--resolution`）。
 
-### 2.3 多维自定义组合与绘图保护规则
+### 2.3 多维自定义组合、高吞吐调度与快筛加速
 
-- **提示词零样本防混算保护**：不同 `prompt_init` 会改变更新前的 zero-shot 文本特征，各模板拥有不同的 `zero_shot_topN_accuracy_percent`。`x_column: auto` 识别到 `prompt_init` 扫描时会自动改为逐模板配对柱状图；若手动设置 `zero_shot.enabled: true` 试图将不同提示词的零样本准确率取平均，绘图器会报错拦截。
-- **三维及以上自定义网格**：若同时放开两个及以上非 `(LR, steps)` 超参数轴（例如 `2 条 prompt_init × 5 个 learning_rates`），所有任务级与汇总统计表（`average_results.{json,csv,md}`、`selection_fraction_chart_data.csv`）均正常完整落盘；`plot.kind: auto` 会自动跳过单轴汇总图并提示在 [3_tpt_ablations_plots.yaml](../configs/visualization/3_tpt_ablations_plots.yaml) 中通过 `data.<维度>` 筛选任意一维切片独立出图。
+- **轨迹自动合并与冻结特征复用（无损提速）**：每张测试图像的冻结视觉编码仅在 Step 0 计算一次；当 `tta_step_options` 含多个步数（如 `1..10`）时，同一 `(model, dataset, prompt, selection, lr, seed)` 会自动合并为 **1 条 `max(steps)` 轨迹**并在各目标步数记录原图指标（7 个 LR × 10 个步数仅需跑 **7 个轨迹任务**，结果与拆成 70 个独立任务一致）。
+- **大显存单卡多路并发（`workers_per_gpu` / `--workers-per-gpu`）**：单个 TPT 任务仅占约 `4.4 GB` 显存。在 49G（RTX 5880 Ada）或 96G（PRO 6000）大显存服务器上可设 `--workers-per-gpu 2`（如 `--devices cuda:0 cuda:1 --workers-per-gpu 2` 用 2 张卡跑 4 路并发，腾出其余显卡）。
+- **分层均匀子集快筛（`subset_ratio` / `--subset-ratio`）**：大网格初筛可传 `--subset-ratio 0.2`（按每个类别固定种子均匀抽取 20% 样本，覆盖全部候选类，避免 `--limit` 仅截取字典序前几个类别的偏置；与 `--limit` 互斥）。开启 `< 1.0` 时输出目录自动追加 `_subset0p2` 后缀与正式全量结果物理隔离。
+- **可选 GPU 多视图增强（`gpu_augment` / `--gpu-augment`）**：默认 `false` 保持原版 CPU PIL 增强随机流；大规模扫参探索可开启 `--gpu-augment` 改用 GPU `torchvision.transforms.v2` 生成随机视图（同一张对比表或逐样本配对实验请保持同一 `gpu_augment` 设置）。
+- **提示词零样本防混算与三维以上切片出图**：`x_column: auto` 识别到 `prompt_init` 扫描时自动绘制逐模板配对柱状图并拦截跨模板零样本混算；若同时放开两个及以上非 `(LR, steps)` 超参数轴，汇总统计表均完整落盘，`plot.kind: auto` 会提示在 [3_tpt_ablations_plots.yaml](../configs/visualization/3_tpt_ablations_plots.yaml) 中通过 `data.<维度>` 筛选任意一维切片独立出图。
 
 ## 3. 小规模验证（Smoke test）
 

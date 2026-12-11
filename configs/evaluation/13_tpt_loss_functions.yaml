@@ -1,24 +1,25 @@
-# 四种增广视图筛选凭据 × 七种 loss 的一步 episodic TPT；预测和测量使用原图。
+# 多种增广视图筛选凭据（low_entropy / low_energy / high_delta_energy 等）× 七种 loss 的一步 episodic TPT；预测和测量使用原图。
 data_root: data/raw
 class_index: configs/visualization/imagenet_class_index.json
 class_names: configs/evaluation/imagenet_classes_tpt.json
 model_root: models
 output_root: runs/13_tpt_loss_functions
 idea: loss_functions
-run_name:                 # null 时自动时间戳；已有同名 run 禁止覆盖
+run_name: compare_3_selection_criteria_RN50                # null 时自动时间戳；已有同名 run 禁止覆盖
 datasets:
   # - imagenetv2
   - imagenet-a
   # - imagenet-r
   # - imagenet-sketch
 models:                                # 每个模型独立参与 数据集 × seed × n × 模型 × LR × 筛选凭据 × loss 任务切分
-  # - RN50
-  - ViT-B/16
+  - RN50
+  # - ViT-B/16
 devices:
-  - cuda:0
+  # - cuda:0
   - cuda:1
   - cuda:2
   - cuda:3
+workers_per_gpu: 1                     # 单卡并发任务槽位数；大显存卡可设为 2–3 提升多 Loss 吞吐
 seeds:
   - 42
   # - 123
@@ -27,43 +28,49 @@ learning_rates:
 metrics:                               # 评测与绘图选择；不控制训练 loss，训练 E / ΔE 始终可用
   - energy
   - entropy
-selection_criteria:                    # 增广视图筛选凭据；每项独立参与任务切分
+selection_criteria:                    # 增广视图筛选凭据；启用 ≥2 项时自动触发与 low_entropy 的全视图排序一致性对比
   - low_entropy
-  # - high_entropy
   - low_energy
+  - high_delta_energy
+  # - high_entropy
   # - high_energy
 loss_functions:                         # 每个 loss 独立参与任务切分
   - entropy
   - entropy_minus_delta_energy
-  - entropy_plus_exp_neg_delta_energy
+  # - entropy_plus_exp_neg_delta_energy
   - neg_delta_energy
-  - energy
-  - entropy_plus_energy
-  - entropy_plus_exp_energy
+  # - energy
+  # - entropy_plus_energy
+  # - entropy_plus_exp_energy
 lambdas:                               # 仅四个混合 loss 扫描此项；其余三个纯目标不重复
-  - 1.0
+  # - 1.0
   - 2.0
+  # - 3.0
+  - 4.0
+  # - 5.0
 tau: 1.0                               # Energy 温度，作用于能量视图筛选、训练 E / ΔE 和评测 Energy
 n:                                     # 仅选前 n 大类别，各独立处理后平均 n 项；每项 Energy 内仍对全部 K 类求和
-  # - 1
+  - 1
   # - 2
   - 3
   # - 4
-  # - 5
+  - 5
 views: 64
-selection_fractions: true              # 按比例筛选视图；与 selection_counts 二选一
+gpu_augment: false                     # true 时改用 GPU transforms.v2 加速多视图生成（默认 false 严格对齐原版 PIL）
+selection_fractions: false              # 按比例筛选视图；与 selection_counts 二选一
 fraction_options:                      # 候选比例；仅 selection_fractions 为 true 时生效
   - 0.1
-selection_counts: false                # 按数量筛选视图；与 selection_fractions 二选一
+selection_counts: true                # 按数量筛选视图；与 selection_fractions 二选一
 count_options:                         # 候选数量；仅 selection_counts 为 true 时生效，范围 1..views
-  - 1
+  - 3
   # - 6
 weight_decay: 0.01
 prompt_init: a photo of a
 resolution: 224
-num_workers: 2
+num_workers: 4
 print_frequency: 100
 limit: null
+subset_ratio: null                     # 分层快筛比例（如 0.2 按类别均匀抽 20%，自动隔离至 *_subset0p2 目录）；null 为全量
 plot:
   enabled: true
   config: configs/visualization/13_tpt_loss_functions.yaml

@@ -46,10 +46,24 @@ from evaluate_tpt import (
     TPTTransform,
     average_entropy,
     candidate_class_indices,
+    forward_selected_views,
     load_class_index,
     load_class_names,
     set_seed,
 )
+from runtime_optimizations import (
+    GPUViewAugmenter,
+    apply_subset_idea_guard,
+    configure_cpu_threads,
+    dataloader_worker_init,
+    expand_device_slots,
+    stratified_subset_indices,
+    unpack_views_batch,
+    validate_subset_and_limit,
+    validate_workers_per_gpu,
+)
+
+configure_cpu_threads(2)
 _transitions = importlib.import_module("5_evaluate_tpt_transition_stats")
 marginal_cross_entropy = _transitions.marginal_cross_entropy
 select_low_entropy_count = _transitions.select_low_entropy_count
@@ -63,9 +77,9 @@ METRICS = (
 NEAR_ZERO_THRESHOLD = 1e-4
 CONFIG_KEYS = {
     "data_root", "class_index", "class_names", "model_root", "output_root", "idea",
-    "run_name", "datasets", "models", "devices", "seeds", "learning_rates",
-    "num_workers", "views", "selection_fraction", "weight_decay", "prompt_init",
-    "resolution", "print_frequency", "limit", "gradient_epsilon", "save_vectors",
+    "run_name", "datasets", "models", "devices", "workers_per_gpu", "seeds", "learning_rates",
+    "num_workers", "views", "gpu_augment", "selection_fraction", "weight_decay", "prompt_init",
+    "resolution", "print_frequency", "limit", "subset_ratio", "gradient_epsilon", "save_vectors",
     "log_file", "plot",
 }
 DEFAULTS: dict[str, Any] = {
@@ -79,16 +93,19 @@ DEFAULTS: dict[str, Any] = {
     "datasets": ["imagenet-a"],
     "models": ["ViT-B/16"],
     "devices": [f"cuda:{index}" for index in range(4)],
+    "workers_per_gpu": 1,
     "seeds": [123],
     "learning_rates": [0.003],
     "num_workers": 2,
     "views": 64,
+    "gpu_augment": False,
     "selection_fraction": 0.1,
     "weight_decay": 0.01,
     "prompt_init": "a photo of a",
     "resolution": 224,
     "print_frequency": 100,
     "limit": None,
+    "subset_ratio": None,
     "gradient_epsilon": 1e-12,
     "save_vectors": False,
     "log_file": "run.log",
@@ -144,16 +161,19 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--devices", nargs="+")
+    parser.add_argument("--workers-per-gpu", type=int)
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--learning-rates", type=float, nargs="+")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--views", type=int)
+    parser.add_argument("--gpu-augment", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--selection-fraction", type=float)
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--prompt-init")
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--print-frequency", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--subset-ratio", type=float)
     parser.add_argument("--gradient-epsilon", type=float)
     parser.add_argument("--save-vectors", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=None)
@@ -168,10 +188,13 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
         "data_root": cli.data_root, "class_index": cli.class_index, "class_names": cli.class_names,
         "model_root": cli.model_root, "output_root": cli.output_root, "idea": cli.idea,
         "run_name": cli.run_name, "datasets": cli.datasets, "models": cli.models,
-        "devices": cli.devices, "seeds": cli.seeds, "learning_rates": cli.learning_rates,
-        "num_workers": cli.num_workers, "views": cli.views, "selection_fraction": cli.selection_fraction,
+        "devices": cli.devices, "workers_per_gpu": cli.workers_per_gpu,
+        "seeds": cli.seeds, "learning_rates": cli.learning_rates,
+        "num_workers": cli.num_workers, "views": cli.views, "gpu_augment": cli.gpu_augment,
+        "selection_fraction": cli.selection_fraction,
         "weight_decay": cli.weight_decay, "prompt_init": cli.prompt_init, "resolution": cli.resolution,
-        "print_frequency": cli.print_frequency, "limit": cli.limit, "gradient_epsilon": cli.gradient_epsilon,
+        "print_frequency": cli.print_frequency, "limit": cli.limit, "subset_ratio": cli.subset_ratio,
+        "gradient_epsilon": cli.gradient_epsilon,
         "save_vectors": cli.save_vectors,
     }
     for key, value in cli_map.items():
@@ -236,8 +259,13 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, Path]
         values[field] = value
     if not isinstance(values["save_vectors"], bool):
         raise SystemExit("save_vectors must be true or false")
+    values["workers_per_gpu"] = validate_workers_per_gpu(values["workers_per_gpu"])
+    if not isinstance(values["gpu_augment"], bool):
+        raise SystemExit("gpu_augment must be true or false")
     if values["limit"] is not None and (not isinstance(values["limit"], int) or isinstance(values["limit"], bool) or values["limit"] < 1):
         raise SystemExit("limit must be a positive integer or null")
+    values["subset_ratio"] = validate_subset_and_limit(values["subset_ratio"], values["limit"])
+    values["idea"] = apply_subset_idea_guard(values["idea"], values["subset_ratio"])
     run_name = values["run_name"] or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output_parent = values["output_root"] / (f"idea_{values['idea']}" if values["idea"] else "")
     values["output_parent"] = output_parent
@@ -418,7 +446,51 @@ def branch_gradient_update(
     return gradient, update, float(loss.detach().float().item())
 
 
+def both_branch_gradients_and_updates(
+    model: TPTClassifier,
+    views_fp32: torch.Tensor,
+    selected_indices: torch.Tensor,
+    theta0: torch.Tensor,
+    local_target: int,
+    learning_rate: float,
+    weight_decay: float,
+    device: torch.device,
+) -> tuple[tuple[torch.Tensor, torch.Tensor, float], tuple[torch.Tensor, torch.Tensor, float]]:
+    """Compute T and C raw gradients + 1-step AdamW updates from a single shared θ0 forward."""
+    with torch.no_grad():
+        model.prompt_learner.ctx.copy_(theta0)
+    with torch.autocast(device_type=device.type, enabled=False):
+        logits = forward_selected_views(model, views_fp32, selected_indices)
+        t_loss = average_entropy(logits)
+        c_loss = marginal_cross_entropy(logits, local_target)
+    if not torch.isfinite(t_loss):
+        raise RuntimeError("Non-finite T loss")
+    if not torch.isfinite(c_loss):
+        raise RuntimeError("Non-finite C loss")
+
+    t_grad_raw, = torch.autograd.grad(t_loss, model.prompt_learner.ctx, retain_graph=True)
+    c_grad_raw, = torch.autograd.grad(c_loss, model.prompt_learner.ctx, retain_graph=False)
+    results = []
+    for objective, loss_tensor, grad_raw in (("T", t_loss, t_grad_raw), ("C", c_loss, c_grad_raw)):
+        gradient = grad_raw.detach().float().clone()
+        if not torch.isfinite(gradient).all():
+            raise RuntimeError(f"Non-finite {objective} gradient")
+        with torch.no_grad():
+            model.prompt_learner.ctx.copy_(theta0)
+        optimizer = torch.optim.AdamW(
+            [model.prompt_learner.ctx], lr=learning_rate, weight_decay=weight_decay
+        )
+        model.prompt_learner.ctx.grad = grad_raw.detach().clone()
+        optimizer.step()
+        update = model.prompt_learner.ctx.detach().float().clone() - theta0.detach().float()
+        if not torch.isfinite(update).all():
+            raise RuntimeError(f"Non-finite {objective} optimizer update")
+        results.append((gradient, update, float(loss_tensor.detach().float().item())))
+    return results[0], results[1]
+
+
 def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name: str, learning_rate: float, seed: int, device_name: str, position: int, seed_root: str, runtime_device_name: str | None = None) -> dict[str, Any]:
+    configure_cpu_threads(2)
     args = argparse.Namespace(**serialized_args)
     device = torch.device(runtime_device_name or device_name)
     if device.type == "cuda":
@@ -436,18 +508,32 @@ def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name
     import clip
     class_index = load_class_index(Path(args.class_index))
     all_names = load_class_names(Path(args.class_names))
-    transform = TPTTransform(args.resolution, args.views, True)
+    use_gpu_augment = bool(getattr(args, "gpu_augment", False) and args.views > 1)
+    transform = TPTTransform(args.resolution, args.views, True, gpu_augment=use_gpu_augment)
+    gpu_augmenter = GPUViewAugmenter(args.resolution, args.views) if use_gpu_augment else None
     full_dataset = IdentifiedVariantDataset(Path(args.data_root) / dataset_name, dataset_name, class_index, transform)
     candidate_indices = candidate_class_indices(full_dataset, dataset_name)
     candidate_names = [all_names[index] for index in candidate_indices]
     global_to_local = {global_index: local_index for local_index, global_index in enumerate(candidate_indices)}
-    dataset: Dataset = full_dataset if args.limit is None else Subset(full_dataset, range(min(args.limit, len(full_dataset))))
+    subset_ratio = getattr(args, "subset_ratio", None)
+    if args.limit is not None:
+        dataset: Dataset = Subset(full_dataset, range(min(args.limit, len(full_dataset))))
+    elif subset_ratio is not None and subset_ratio < 1.0 and hasattr(full_dataset, "samples"):
+        sub_indices = stratified_subset_indices(full_dataset.samples, subset_ratio, seed)
+        dataset = Subset(full_dataset, sub_indices) if sub_indices is not None else full_dataset
+    else:
+        dataset = full_dataset
     checkpoint = Path(args.model_root) / MODEL_FILES[model_name]
     if not checkpoint.is_file():
         raise FileNotFoundError(f"Model checkpoint does not exist: {checkpoint}")
     model = TPTClassifier(clip, checkpoint, candidate_names, args.prompt_init, device).to(device)
     model.eval()
-    loader_kwargs: dict[str, Any] = {"batch_size": 1, "shuffle": False, "num_workers": args.num_workers, "pin_memory": device.type == "cuda", "persistent_workers": args.num_workers > 0, "generator": torch.Generator().manual_seed(seed)}
+    loader_kwargs: dict[str, Any] = {
+        "batch_size": 1, "shuffle": False, "num_workers": args.num_workers,
+        "pin_memory": device.type == "cuda", "persistent_workers": args.num_workers > 0,
+        "worker_init_fn": dataloader_worker_init if args.num_workers > 0 else None,
+        "generator": torch.Generator().manual_seed(seed),
+    }
     if args.num_workers > 0:
         loader_kwargs["multiprocessing_context"] = "spawn"
     loader = DataLoader(dataset, **loader_kwargs)
@@ -457,7 +543,7 @@ def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name
     progress = tqdm(loader, desc=f"{device} / gradient alignment / lr={learning_rate:g} / seed={seed} / {dataset_name}", unit="image", position=position, leave=True, disable=not os.isatty(1))
     with writable(incremental).open("w", encoding="utf-8", buffering=1) as stream:
         for view_list, labels, sample_ids in progress:
-            views = torch.cat(view_list, dim=0).to(device, non_blocking=True)
+            views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
             true_label = int(labels.item())
             if true_label not in global_to_local:
                 raise RuntimeError(f"Ground-truth label {true_label} is outside candidate classes")
@@ -468,9 +554,10 @@ def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name
                 initial_logits = model(views)
             _, selected_indices = select_low_entropy_count(initial_logits, args.selection_count)
             theta0 = model.prompt_learner.ctx.detach().clone()
-            selected_views = views[selected_indices]
-            t_gradient, t_update, t_loss = branch_gradient_update(model, selected_views, theta0, "T", local_target, learning_rate, args.weight_decay, device)
-            c_gradient, c_update, c_loss = branch_gradient_update(model, selected_views, theta0, "C", local_target, learning_rate, args.weight_decay, device)
+            (t_gradient, t_update, t_loss), (c_gradient, c_update, c_loss) = both_branch_gradients_and_updates(
+                model, views.float(), selected_indices, theta0, local_target,
+                learning_rate, args.weight_decay, device,
+            )
             metrics = vector_metrics(t_gradient, c_gradient, t_update, c_update, args.gradient_epsilon)
             canonical_prediction = candidate_indices[int(initial_logits[:1].argmax(dim=1).item())]
             initial_correct = canonical_prediction == true_label
@@ -609,6 +696,14 @@ def finalize_task(task_root: Path, plot_config: Path | None, output_root: Path |
 
 def task_environment(device_name: str | None) -> dict[str, str]:
     env = os.environ.copy()
+    for name in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        env.setdefault(name, "1")
     if device_name is None or torch.device(device_name).type != "cuda":
         env["CUDA_VISIBLE_DEVICES"] = ""
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -738,7 +833,8 @@ def main(argv: list[str] | None = None) -> None:
     atomic_write_text(artifact_path(args.output_root / "resolved_config.yaml"), yaml.safe_dump(payload, sort_keys=False, allow_unicode=True))
     jobs = build_jobs(args)
     combination_count = len(args.models) * len(args.datasets) * len(args.learning_rates)
-    devices = args.devices[:min(len(args.devices), combination_count)]
+    slot_devices = expand_device_slots(args.devices, getattr(args, "workers_per_gpu", 1))
+    devices = slot_devices[:min(len(slot_devices), combination_count)]
     logger.info("resolved args=%s", payload)
     print(f"[INFO] TPT gradient alignment: {len(jobs)} tasks, devices={', '.join(devices)}", flush=True)
     try:

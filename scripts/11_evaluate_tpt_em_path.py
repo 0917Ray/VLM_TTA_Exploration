@@ -25,6 +25,9 @@ import yaml
 
 base = importlib.import_module('10_evaluate_tpt_directional_curvature')
 plots = importlib.import_module('11_plot_tpt_em_path')
+from runtime_optimizations import configure_cpu_threads, dataloader_worker_init, unpack_views_batch
+
+configure_cpu_threads(2)
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS = {**base.DEFAULTS, 'output_root': 'runs/11_tpt_em_path', 'idea': 'EM_direction_EM_CE',
             'precision': 'float32', 'selection_fractions': False, 'selection_counts': True,
@@ -293,6 +296,7 @@ def evaluate_task(spec):
         raise ValueError(f'{model_name} requires resolution {model.image_encoder.input_resolution}')
     kwargs = dict(batch_size=1, shuffle=False, num_workers=args.num_workers,
                   persistent_workers=args.num_workers > 0, pin_memory=device.type == 'cuda',
+                  worker_init_fn=dataloader_worker_init if args.num_workers > 0 else None,
                   generator=torch.Generator().manual_seed(seed))
     if args.num_workers:
         kwargs['multiprocessing_context'] = 'spawn'
@@ -306,7 +310,7 @@ def evaluate_task(spec):
             target = target_map[int(labels.item())]
             with torch.no_grad():
                 model.reset()
-                views = torch.cat(view_list).to(device=device, dtype=model.clip_dtype)
+                views = unpack_views_batch(view_list, device, dtype=model.clip_dtype)
                 features = model.image_encoder(views)
                 features = features / features.norm(dim=-1, keepdim=True)
                 initial_logits = base.logits_from_features(model, features, args.class_batch_size)

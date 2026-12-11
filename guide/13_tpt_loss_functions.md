@@ -1,23 +1,26 @@
 # 13. 不同视图筛选凭据与 TPT loss function
 
-在相同一步 episodic AdamW TPT 协议下，联合对比 **4 种增广视图筛选凭据**（低熵、高熵、低 Energy、高 Energy）与 **7 种由预测熵 $H$、自由能 $E$ 和边际能量差 $\Delta E$（及其线性/指数组合）构成的可微优化目标**，输出各筛选凭据下各目标与权重 $\lambda$ 的原图准确率对比图及更新前后的 Energy / Entropy 分组统计图。先完成 [准备工作](0_preparation.md)，在仓库根目录执行 `conda activate clip`；下文命令默认在仓库根目录执行（切换目录时显式写出 `cd`）。
+在相同一步 episodic AdamW TPT 协议下，联合对比 **增广视图筛选凭据**（核心对比 `low_entropy`、`low_energy`、`high_delta_energy` 三种方案，同时兼容反向诊断基线 `high_entropy`、`high_energy`）与 **7 种由预测熵 $H$、自由能 $E$ 和边际能量差 $\Delta E$（及其线性/指数组合）构成的可微优化目标**；当实验启用 $\ge 2$ 种筛选方案时，自动计算全部候选视图（如 `64` 个视图）相对于 `low_entropy` 的 **Kendall's Tau 与 Spearman's Rho 排序一致性**，并在 `summary/metrics/` 中自动汇总各筛选方案的 **$H_{\text{sel}}$、$E_{\text{sel}}$、$\Delta E_{\text{sel}}$、纠错数 (`W→C`)、误伤数 (`C→W`)、净增样本与最终原图 TPT 准确率**。先完成 [准备工作](0_preparation.md)，在仓库根目录执行 `conda activate clip`；下文命令默认在仓库根目录执行（切换目录时显式写出 `cd`）。
 
 **评测与输出约定**：TPT 更新使用增广及按指定凭据筛选的视图，最终评测的 loss、预测概率与准确率一律使用标准原图视图 `views[:1]`（$p_0=\mathrm{softmax}(z(x_0;\theta))$）。输出层级、`png/` 与 `pdf/` 分目录保存及逐任务即时落盘规则见 [统一输出目录规范](output_layout.md) 与 [逐任务输出与提前终止](output_layout.md#逐任务输出与提前终止)。
 
-## 1. 四种视图筛选凭据与七种 loss 的定义
+## 1. 视图筛选凭据、全视图排序比较与七种 loss 的定义
 
-### 1.1 四种增广视图筛选凭据（`selection_criteria`）
+### 1.1 增广视图筛选凭据（`selection_criteria`）与自动排序一致性对比
 
 每张图像构造总数为 `views`（含下标 `0` 标准原图视图与 `views - 1` 个随机增广视图）的候选集合，在更新前用初始参数计算逐视图 logits $s^{(v)}$，在 FP64 下计算逐视图分数并选出 `selection_count` 个视图（由 `selection_fractions: true` + `fraction_options` 按 `int(views * fraction)` 确定，或由 `selection_counts: true` + `count_options` 直接指定数量；并列分数按视图下标升序 `stable=True` 稳定打破，离散索引不向筛选分数求导）：
 
-| 编号 | `selection_criteria` 配置名 | 逐视图筛选分数（FP64） | 排序方向 |
-| :---: | --- | --- | --- |
-| 1 | `low_entropy` | $H_v = -\sum_{i=1}^K p_{v,i}\ln p_{v,i},\ p_v=\mathrm{softmax}(s^{(v)})$ | 升序（取最低熵前 $V$ 个） |
-| 2 | `high_entropy` | $H_v = -\sum_{i=1}^K p_{v,i}\ln p_{v,i},\ p_v=\mathrm{softmax}(s^{(v)})$ | 降序（取最高熵前 $V$ 个） |
-| 3 | `low_energy` | $E_v = -\tau\log\sum_{i=1}^K \exp(s_i^{(v)}/\tau)$ | 升序（取最低 Energy 前 $V$ 个） |
-| 4 | `high_energy` | $E_v = -\tau\log\sum_{i=1}^K \exp(s_i^{(v)}/\tau)$ | 降序（取最高 Energy 前 $V$ 个） |
+| 编号 | `selection_criteria` 配置名 | 逐视图筛选分数（FP64） | 排序方向 | 角色 |
+| :---: | --- | --- | --- | --- |
+| 1 | `low_entropy` | $H_v = -\sum_{i=1}^K p_{v,i}\ln p_{v,i},\ p_v=\mathrm{softmax}(s^{(v)})$ | 升序（取最低熵前 $V$ 个） | 核心对比（基准） |
+| 2 | `low_energy` | $E_v = -\tau\log\sum_{i=1}^K \exp(s_i^{(v)}/\tau)$ | 升序（取最低 Energy 前 $V$ 个） | 核心对比 |
+| 3 | `high_delta_energy` | $\Delta E_v = E_{1,v} - E_{0,v} = \frac{1}{n}\sum_{c=1}^n E_{c,v} - E_{0,v}$ | 降序（取最高 $\Delta E_v$ 前 $V$ 个） | 核心对比 |
+| 4 | `high_entropy` | $H_v = -\sum_{i=1}^K p_{v,i}\ln p_{v,i},\ p_v=\mathrm{softmax}(s^{(v)})$ | 降序（取最高熵前 $V$ 个） | 反向诊断基线 |
+| 5 | `high_energy` | $E_v = -\tau\log\sum_{i=1}^K \exp(s_i^{(v)}/\tau)$ | 降序（取最高 Energy 前 $V$ 个） | 反向诊断基线 |
 
-其中 $H_v$ 与 $E_v$ 的定义与 [实验 14](14_entropy_energy_rank_correlation.md#2-测量定义) 完全对齐。
+其中 $H_v$ 与 $E_v$ 的定义与 [实验 14](14_entropy_energy_rank_correlation.md#2-测量定义) 完全对齐，$\Delta E_v$ 的 top-$n$ 独立置零定义与 [实验 12](12_delta_energy_and_entropy.md#1-定义与评测协议) 及下文 1.2 节一致。
+
+- **多选择方案自动触发全视图排序比较**：当配置项 `selection_criteria` 包含 **2 种及以上**筛选方案（如 `[low_entropy, low_energy, high_delta_energy]`）时，`adapt()` 在更新前自动对每张图像的**全部 `views`（如 64 个）候选视图**，按各方案“从最优先选中（名次 1）到最后淘汰（名次 `views`）”的偏好分数计算平均名次（`rankdata(..., method='average')`：如 `low_entropy` 对 $+H_v$ 升序排名、`low_energy` 对 $+E_v$ 升序排名、`high_delta_energy` 对 $-\Delta E_v$ 升序排名），并与 `low_entropy` 的偏好名次逐视图配对计算带并列校正的 **Kendall's Tau（$\tau_b$）** 与 **Spearman's Rho（$\rho$）**（`+1` 表示与 `low_entropy` 排序完全一致，`-1` 表示完全相反；若某张图像的分数向量为常数或 `views < 2`，记为 `null` 并排除出有效均值与 `ddof=0` 总体标准差统计）。
 
 ### 1.2 七种可微优化目标（`loss_functions`）
 
@@ -55,7 +58,7 @@
 
 每张图像先将 prompt 重置为 `a photo of a {class}.`，根据当前任务的视图规模（`fraction_<f>` 或 `count_<k>`）与 `selection_criterion` 从初始视图集合中选出对应数量的视图。在相同数据集、模型、seed、$n$、视图选择规模与 `selection_criterion` 下，7 种目标共享完全相同的初始状态与 `selected_view_indices`，仅替换一步 AdamW 的反向传播目标；不同 `selection_criterion` 则使用相同随机种子采样出的同一组增广图像，仅改变筛选凭据。更新前后的预测类别、准确率和 Energy / Entropy 指标均在原图标准视图 `views[:1]` 上计算。
 
-`tau` 同时作用于能量类视图筛选（`low_energy`、`high_energy`）、训练阶段的筛选视图 $E$ / $\Delta E$ 和评测阶段的原图 Energy（`entropy` 的 softmax 与熵筛选不使用温度 `tau`）；`n` 同时作用于训练阶段筛选视图 $\Delta E$ 和评测阶段原图 Energy / Entropy。配置项 `metrics`（`energy`、`entropy`）**仅控制原图评测与单任务分组图输出**；即使 `metrics` 只保留 `entropy`，能量筛选与含 $E$ 或 $\Delta E$ 的训练目标依然正常计算。真实标签仅用于准确率和正确性分组，不进入任何训练目标或视图筛选。
+`tau` 同时作用于能量类视图筛选（`low_energy`、`high_energy`、`high_delta_energy`）、训练阶段的筛选视图 $E$ / $\Delta E$ 和评测阶段的原图 Energy（`entropy` 的 softmax 与熵筛选不使用温度 `tau`）；`n` 同时作用于 `high_delta_energy` 视图筛选、训练阶段筛选视图 $\Delta E$ 和评测阶段原图 Energy / Entropy。当 `selection_criterion: high_delta_energy` 与含 $\Delta E$ 的损失函数（`entropy_minus_delta_energy`、`entropy_plus_exp_neg_delta_energy`、`neg_delta_energy`）组合时，构建任务与执行适应阶段均通过 `selection_n == loss_n == task_n` 严格校验确保筛选阶段的 $\Delta E_v(n)$ 与损失函数的 $\Delta E_v(n)$ 使用完全相同的 `n`。配置项 `metrics`（`energy`、`entropy`）**仅控制原图评测与单任务分组图输出**；即使 `metrics` 只保留 `entropy`，能量筛选与含 $E$ 或 $\Delta E$ 的训练目标依然正常计算。真实标签仅用于准确率和正确性分组，不进入任何训练目标或视图筛选。
 
 ## 3. 环境与入口检查
 
@@ -78,7 +81,7 @@ python scripts/13_evaluate_tpt_loss_functions.py --help
 - 默认网格与任务总数：`datasets: [imagenet-a]`（其余三个变体已注释）、`models: [ViT-B/16]`（`RN50` 已注释）、`devices: [cuda:0, cuda:1, cuda:2, cuda:3]`（4 张 GPU）、`seeds: [42]`（`123` 已注释）、`learning_rates: [0.003]`、`n: [3]`（`1, 2, 4, 5` 已注释）、`selection_criteria: [low_entropy, low_energy]`（`high_entropy` 与 `high_energy` 已注释）、全部 7 种 `loss_functions`、`lambdas: [1.0, 2.0]`（2 个 $\lambda$）。启用全部 7 种 loss 时，每个筛选凭据包含 $3 + 4\times|\text{lambdas}| = 3 + 4\times 2 = 11$ 个目标配置，因此默认 YAML 共切分为 **$1\times 1\times 1\times 1\times 1\times 1\times 2\times 11 = 22$ 个独立任务**（若同时启用全部 4 种筛选凭据则为 44 个任务；若扩展至 2 个数据集 × 2 个 seed × 3 个 $n$ × 4 种筛选凭据，则为 $2\times 2\times 3\times 1\times 1\times 1\times 4\times 11 = 528$ 个任务；`entropy`、`neg_delta_energy`、`energy` 三个纯目标也按每个 `selection_criterion` 与 $n$ 独立落盘，便于严格同组配对）。
 - 视图规模与设备：`views: 64`，支持 `selection_fractions: true` + `fraction_options: [0.1]`（按比例）或 `selection_counts: true` + `count_options: [1, ...]`（按数量，二选一；CLI 对应 `--selection-fraction`、`--selection-fractions`、`--selection-count`、`--selection-counts` 互斥覆盖），`metrics: [energy, entropy]`、`tau: 1.0`、`weight_decay: 0.01`、`num_workers: 2`。
 
-每个 **`dataset × seed × n × model × learning_rate × selection_key × selection_criterion × loss_function × 有效 lambda`** 作为一个独立子进程任务，由空闲 GPU 从共享队列动态领取；实验 13 与实验 12/14 共用基于物理 GPU UUID 的文件锁，防止多入口同时占用同一张物理卡。交互终端进度条自动适配窗口列宽并实时展示 `Used`、`Left`、当前累计原图 TPT 准确率 `top1` 与同样本 zero-shot 准确率 `zs`。每个任务独立重置随机种子、模型、优化器和 AMP scaler。重复参数、设备别名冲突、未知筛选凭据、未知 loss、负数/非有限 $\lambda$ 或超出数据集候选类别数的 $n$ 均在启动前报错拒绝；任一任务失败后停止派发新任务，等待运行中子进程退出并写入 `metadata/FAILED.json`，不生成运行级完成标记。
+每个 **`dataset × seed × n × model × learning_rate × selection_key × selection_criterion × loss_function × 有效 lambda`** 对应一份完整的任务产物目录；**跨多 `n` 自动合并与 `n` 无关的目标**：当配置了多个 `n`（如 `n: [3, 4, 5]`），且某个任务的视图筛选（如 `low_entropy`、`low_energy`）与优化目标（如 `entropy`、`energy`、`entropy_plus_energy`、`entropy_plus_exp_energy`）均不依赖 `n` 时，调度器自动将该组不同 `n` 合并为 **1 次 GPU 模型前向与单步更新**（不在每个 `n` 下重复跑多次 `entropy` 实验），并在该次运行内直接写出各 `n` 对应的事后原图 $\Delta E(n)/\Delta H(n)$ 诊断指标与同组基线对照（在 `accuracy_results.md` 第 2 节总表中自动合并展示为 `3,4,5`；注意 `high_delta_energy` 筛选本身依赖 `n`，因此在每个 `n` 下仍独立执行）。子进程任务由空闲 GPU 槽位从共享队列动态领取；实验 13 与实验 12/14 共用基于物理 GPU UUID 的多槽位文件锁（默认 `workers_per_gpu: 1`；在 49G/96G 大显存卡上可传 `--workers-per-gpu 2`～`3` 让单卡并行跑多组 Loss）。探索大规模 Loss × $\lambda$ 组合时，可先传 `--subset-ratio 0.2`（按类别均匀抽样 20% 快筛，自动隔离到 `idea_<name>_subset0p2/` 目录，与 `--limit` 互斥）及可选 `--gpu-augment`（改用 GPU `transforms.v2` 多视图增强；正式同表对比保持统一的 `gpu_augment` 设置）。交互终端进度条自动适配窗口列宽并实时展示 `Used`、`Left`、当前累计原图 TPT 准确率 `top1` 与同样本 zero-shot 准确率 `zs`。重复参数、设备别名冲突、未知筛选凭据、未知 loss、负数/非有限 $\lambda$ 或超出数据集候选类别数的 $n$ 均在启动前报错拒绝；任一任务失败后停止派发新任务，等待运行中子进程退出并写入 `metadata/FAILED.json`，不生成运行级完成标记。
 
 ## 5. 小规模验证（Smoke test）
 
@@ -131,11 +134,14 @@ python scripts/13_evaluate_tpt_loss_functions.py \
   --devices cuda:0 cuda:1 cuda:2 cuda:3 \
   --run-name 2_sets_2_seed_4_sel_7_losses_2_lambda_3_n
 
-# 单卡仅比较低熵与低 Energy 两种筛选凭据
+# 对比 low_entropy / low_energy / high_delta_energy 三种视图筛选方式（自动输出排序相关性与选择效果汇总表）
 python scripts/13_evaluate_tpt_loss_functions.py \
   --config configs/evaluation/13_tpt_loss_functions.yaml \
-  --selection-criteria low_entropy low_energy \
-  --devices cuda:0 --run-name low_entropy_vs_low_energy_1gpu
+  --selection-criteria low_entropy low_energy high_delta_energy \
+  --loss-functions entropy entropy_minus_delta_energy neg_delta_energy \
+  --lambdas 1 2 --n 3 --selection-fraction 0.1 \
+  --devices cuda:0 cuda:1 cuda:2 cuda:3 \
+  --run-name compare_3_selection_criteria
 
 # 固定四种筛选凭据，仅比较部分 Energy / Delta Energy 目标与多个 lambda
 python scripts/13_evaluate_tpt_loss_functions.py \
@@ -198,15 +204,23 @@ runs/13_tpt_loss_functions/[idea_<name>/]run_<id>/
     ├── metrics/
     │   ├── results.{json,csv,md}
     │   ├── average_results.{json,csv,md}
-    │   ├── accuracy_results.{json,csv,md}        # 每完成 1 个任务即实时写入：含总表、分类子表及动态加粗最优 Acc
-    │   └── average_accuracy_results.{json,csv,md}# 随已完成全部配置 seed 的方法实时刷新（单 seed 时逐任务同步刷新）
+    │   ├── accuracy_results.{json,csv,md}        # 每完成 1 个任务即实时写入：含总表、分类子表、选择方式效果表及动态加粗最优 Acc
+    │   ├── average_accuracy_results.{json,csv,md}# 随已完成全部配置 seed 的方法实时刷新
+    │   ├── selection_summary.{json,csv,md}       # 不同样本选择方式的 H_sel / E_sel / ΔE_sel / W→C / C→W / 净增样本 / TPT 准确率汇总
+    │   ├── average_selection_summary.{json,csv,md}
+    │   ├── selection_ranking_correlation.{json,csv,md}         # ≥2 种筛选方案时自动生成：全视图与 low_entropy 的 Kendall's Tau / Spearman's Rho
+    │   └── average_selection_ranking_correlation.{json,csv,md} # 跨 seed 排序相关性汇总（≥2 种筛选方案时）
     └── by_dataset/<dataset>/seed_<seed>/metrics/
         ├── results.{json,csv,md}                 # 随任务完成刷新的增量测量表
-        └── accuracy_results.{json,csv,md}        # 随任务完成刷新的增量准确率表
+        ├── accuracy_results.{json,csv,md}        # 随任务完成刷新的增量准确率表
+        ├── selection_summary.{json,csv,md}       # 该数据集/seed 下的样本选择方式效果汇总
+        └── selection_ranking_correlation.{json,csv,md} # ≥2 种筛选方案时自动生成
 ```
 
 - **逐样本优化诊断与原图评测分离**：`sample_metrics.*` 在实验 12 字段基础上新增 `selection_criterion`、`loss_function`、`lambda_weight`、`optimizer_loss`（实际反向传播总目标）、`optimizer_entropy`、`optimizer_energy`、`optimizer_delta_energy`、`optimizer_energy_term`（当前目标使用的 $E$、$\exp(E)$、$\Delta E$ 或 $\exp(-\Delta E)$ 筛选视图均值；纯 `entropy` 下为 `0`）、`optimizer_weighted_energy_term`、`prompt_update_l2`、`amp_scale` 与 `amp_retries`。所有 `optimizer_*` 字段均来自**更新前按 `selection_criterion` 选出的筛选视图**（纯 `neg_delta_energy` 与纯 `energy` 目标下 `optimizer_entropy` 仅作诊断记录，不参与反向传播）；`zero_shot` / `tpt` 测量与分类正确性则严格来自更新前后的原图 `views[:1]`。
-- **实时增量写入与最优准确率动态加粗（`summary/metrics/accuracy_results.md`）**：每当任意一个子进程任务完成，主进程立即原子刷新 `summary/metrics/accuracy_results.{json,csv,md}` 与 `summary/by_dataset/<dataset>/seed_<seed>/metrics/accuracy_results.{json,csv,md}`（若已有方法完成了全部配置 `seeds`，同步刷新 `summary/metrics/average_accuracy_results.{json,csv,md}`），无需等待整轮实验结束。其中 `accuracy_results.md` 同时输出：（1）各分组当前最优速览；（2）全部已完成任务总表；（3）按视图筛选凭据（`selection_criterion`）分组的子表；（4）按 Loss 目标跨筛选凭据的横向对比表，并随着新结果写入动态更新并以**粗体**高亮全局最优与各分类组内最优 TPT Top-1（全局最高额外标记 `★`）。
+- **实时增量写入、样本选择方式效果对比与全视图排序一致性汇总**：每当任意一个子进程任务完成，主进程立即原子刷新 `summary/metrics/` 与 `summary/by_dataset/<dataset>/seed_<seed>/metrics/` 下的两套核心对比表：
+  - `accuracy_results.{json,csv,md}`（及跨 seed `average_accuracy_results.*`）：包含（1）各分组当前最优速览；（2）全部已完成任务总表；（3）按视图筛选凭据分组子表；（4）按 Loss 目标跨筛选凭据横向对比表；（5）按 Loss 分组的不同样本选择方式效果对比表（`筛选条件 | 选中视图平均熵 H_sel | 选中视图平均 Energy E_sel | 选中视图平均 ΔE_sel | 纠错数 (W→C) | 误伤数 (C→W) | 净增样本 | TPT 准确率 (%)`）；（6）当实验启用 $\ge 2$ 种筛选方案时，自动附加全视图排序一致性表（`Kendall's Tau` 与 `Spearman's Rho`），并动态**加粗**全局与组内最优 TPT Top-1。
+  - `selection_summary.{json,csv,md}`（及跨 seed `average_selection_summary.*`）与 `selection_ranking_correlation.{json,csv,md}`（及跨 seed `average_selection_ranking_correlation.*`，$\ge 2$ 种筛选方案时自动触发）：独立导出的样本选择效果与全视图排序相关性结构化数据表及 Markdown 报告。
 - **两类统计与图表误差线口径区分**：
   1. **单任务 Energy / Entropy 分组图（`<task>/plots/`）**：沿用实验 12，对启用的 $E_0, E_1, \Delta E, H_0, H_1, \Delta H$ 分别绘制 zero-shot 三柱与 TPT 五柱图（双指标共 12 张图）；柱高为组内图像均值，误差线为**跨图像总体方差 `ddof=0`**（`results.*` 另存 `ddof=0` 的 `std`；`average_results.*` 按完整参数与 `selection_criterion / loss_function / lambda_weight` 对齐 seed，计算跨 seed 均值与 `ddof=1` 样本标准差）。
   2. **运行级各 loss 最终准确率对比图（`summary/plots/loss_accuracy/`）**：全部任务完成后读取 `summary/metrics/average_accuracy_results.json`（表格内 `zero_shot_top1`、`tpt_top1`、`top1_gain` 以 `0..1` 比例保存），同时输出：（a）按 `(dataset, model, learning_rate, tau, n, selection_key, selection_criterion)` 分组的单凭据柱状图；（b）当同一设置包含至少 2 种 `selection_criterion` 时，额外输出两张合并分组柱状图：`loss_accuracy__...__all_by_loss.{png,pdf}`（以各 loss 为横轴分组、组内对比各筛选凭据）与 `loss_accuracy__...__all_by_selection_criterion.{png,pdf}`（以各筛选凭据为横轴分组、组内对比各 loss），默认每组最高柱使用 `#971B49` 突出显示、其余柱使用中性灰（`#9BBEC0` / `#182024`）。均拒绝混入 seed 集合、样本数或 zero-shot 基线不一致的结果，对未记录 `selection_criterion` 的历史产物自动按 `low_entropy` 兼容读取（同时保留历史运行中已删除 loss 标签的离线重绘兼容）。纵轴转换为最终 TPT top-1 准确率百分比（`%`），虚线标出同组平均 CLIP zero-shot 准确率；多 seed 柱高为均值，误差线为**跨 seed 样本标准差 `ddof=1`（百分点）**，单 seed 时不画误差线并在副标题标注 `SD undefined`。样式由 `configs/visualization/13_tpt_loss_accuracy.yaml` 控制（`axis.ylim: null` 默认从 0 起算）。

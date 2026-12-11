@@ -223,6 +223,10 @@ def build_tasks(args):
 
 
 def seed_worker(_):
+    try:
+        torch.set_num_threads(1)
+    except RuntimeError:
+        pass
     seed = torch.initial_seed() % 2**32
     random.seed(seed)
     np.random.seed(seed)
@@ -254,7 +258,8 @@ def evaluate_task(spec):
         text /= text.norm(dim=-1, keepdim=True)
         scale = model.logit_scale.exp()
     kwargs = dict(batch_size=1, shuffle=False, num_workers=args.num_workers,
-                  pin_memory=device.type == 'cuda', worker_init_fn=seed_worker,
+                  pin_memory=device.type == 'cuda', persistent_workers=bool(args.num_workers),
+                  worker_init_fn=seed_worker,
                   generator=torch.Generator().manual_seed(spec['seed']))
     if args.num_workers:
         kwargs['multiprocessing_context'] = 'spawn'
@@ -266,11 +271,16 @@ def evaluate_task(spec):
     path = writable(root / 'predictions' / 'view_metrics.jsonl')
     with path.open('w', encoding='utf-8', buffering=1) as stream:
         for index, (view_list, _, sample_ids) in enumerate(loader):
-            views = torch.cat(view_list)
+            views = (
+                view_list.squeeze(0)
+                if torch.is_tensor(view_list) and view_list.ndim == 5 and view_list.shape[0] == 1
+                else view_list if torch.is_tensor(view_list)
+                else torch.cat(list(view_list))
+            )
             chunks = []
             with torch.inference_mode():
                 for batch in views.split(args.inference_batch_size):
-                    image = model.encode_image(batch.to(device)).float()
+                    image = model.encode_image(batch.to(device, non_blocking=(device.type == 'cuda'))).float()
                     image /= image.norm(dim=-1, keepdim=True)
                     chunks.append((scale * image @ text.T).cpu())
             measured = compute_view_rankings(torch.cat(chunks), args.tau)
