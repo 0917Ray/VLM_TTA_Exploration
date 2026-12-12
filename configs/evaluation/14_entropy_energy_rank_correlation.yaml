@@ -1,11 +1,11 @@
-# 固定 CLIP；逐图比较原图 + 随机增广视图的 entropy / energy 升序排名。
+# 固定 CLIP；逐图比较多种视图筛选准则的偏好排序两两相关性，并输出分层总结与圆角瓷砖热力相关图。
 data_root: data/raw
 class_index: configs/visualization/imagenet_class_index.json
 class_names: configs/evaluation/imagenet_classes_tpt.json
 model_root: models
 output_root: runs/14_entropy_energy_rank_correlation
 idea: rank_correlation
-run_name: FULL                          # 自动生成时间戳；禁止覆盖同名执行
+run_name: FULL                          # null 自动生成时间戳；非空固定名称禁止覆盖同名执行
 datasets:
   - imagenetv2
   - imagenet-a
@@ -24,10 +24,27 @@ seeds:
   - 66
   - 123
 views:                                  # 集合总大小，包含 1 个标准原图视图，至少为 2
-  - 16
-  - 32
+  # - 16
+  # - 32
   - 64
-tau: 1.0                                # E = -tau * logsumexp(logits / tau)，仅影响 Energy
+  - 128
+selection_criteria:                     # 可自定义筛选规则，默认三种；high_delta_energy / low_delta_energy 会按下方 n 列表分别展开为独立准则
+  - low_entropy
+  - low_energy
+  - high_delta_energy
+  # - high_entropy
+  # - high_energy
+  # - low_delta_energy
+reference_criteria:                     # 专项对比基准准则：单独绘制与其余所有筛选准则的相关性并输出专项报告
+  - low_entropy
+  - low_energy
+tau: 1.0                                # Energy 与 ΔEnergy 的温度参数
+n:                                      # top-n 列表（可填多个，每个 n 展开为独立的 high_delta_energy_n<k> 准则；也支持单个整数）
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
 prompt_init: a photo of a
 resolution: 224
 inference_batch_size: 32                 # 单图的视图分块推理，控制显存
@@ -37,3 +54,5 @@ limit: null                             # null 为完整数据集；正整数为
 plot:
   enabled: true
   config: configs/visualization/14_entropy_energy_rank_correlation.yaml
+  matrix_config: configs/visualization/14_correlation_matrix.yaml
+  reference_config: configs/visualization/14_reference_correlations.yaml

@@ -46,6 +46,8 @@ SCRIPTS = {
  'plot_loss_accuracy.py': ('13_plot_loss_accuracy.py','plot_config.json'),
  'plot_rank_correlation.py': ('14_plot_entropy_energy_rank_correlation.py','plot_config.yaml'),
  'plot_rank_correlation_summary.py': ('14_plot_rank_correlation_summary.py','plot_config.yaml'),
+ 'plot_correlation_matrix.py': ('14_plot_correlation_matrix.py','plot_config.yaml'),
+ 'plot_reference_correlations.py': ('14_plot_reference_correlations.py','plot_config.yaml'),
  'plot_energy_entropy_accuracy.py': ('15_plot_energy_entropy_accuracy.py','plot_config.yaml'),
 }
 LEGACY_COLORS = {
@@ -246,7 +248,7 @@ def redraw(job, audit_dir):
    record['measurement_schema']='historical; retained from the original standalone plotter'
   shutil.copy2(ROOT/'scripts/publication_style.py',bundle/'publication_style.py')
   command=[sys.executable,str(bundle/job['script'])]
-  if job['source'] in {'14_plot_entropy_energy_rank_correlation.py','14_plot_rank_correlation_summary.py'}:
+  if job['source'] in {'14_plot_entropy_energy_rank_correlation.py','14_plot_rank_correlation_summary.py','14_plot_correlation_matrix.py','14_plot_reference_correlations.py'}:
    command+=['--bundle',str(bundle)]
   else:command+=['--config',str(config)]
   env={**os.environ,'MPLBACKEND':'Agg','OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1'}

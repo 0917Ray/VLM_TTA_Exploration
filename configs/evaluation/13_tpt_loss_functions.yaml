@@ -15,7 +15,7 @@ models:                                # 每个模型独立参与 数据集 × s
   - RN50
   # - ViT-B/16
 devices:
-  # - cuda:0
+  - cuda:0
   - cuda:1
   - cuda:2
   - cuda:3

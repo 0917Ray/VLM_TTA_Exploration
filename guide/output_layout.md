@@ -46,7 +46,7 @@
 | 8 Prompt SVD、9 Prompt 矩阵 | `<model>__<dataset>/seed_<seed>/` | worker 返回前保存谱/矩阵、准确率及允许的图表 |
 | 10 方向曲率、11 EM 路径 | `<combination>/seed_<seed>/` | 每个任务计算完成后立即启动其独立绘图进程 |
 | 12 Energy/Entropy、13 Loss 对比 | `<dataset>/n_<n>/[<model>__lr_<lr>/][<loss组合>/]seed_<seed>/` | 逐任务先保存逐样本测量与准确率，再生成图表；全部结束后生成总汇总 |
-| 14 排序相关性 | `<dataset>/views_<V>/<model>/seed_<seed>/` | 每个任务完成后立即写出逐样本相关性、统计表与分布图 |
+| 14 排序相关性 | `<dataset>/<model>/views_<V>/seed_<seed>/` | 每个任务完成后立即写出逐样本相关性、统计表、分布图与圆角瓷砖热力相关图 |
 | 15 Energy/Entropy 分箱准确率 | `<dataset>/<model>/bin_<bin>/seed_<seed>/` | 每个任务完成后立即写出逐样本测量、区间表与 9 张分箱柱图 |
 
 **状态标记与中断恢复约定**：

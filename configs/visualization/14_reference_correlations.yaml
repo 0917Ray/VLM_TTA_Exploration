@@ -1,0 +1,109 @@
+data:
+  input: reference_data.csv
+  source: ''
+figure:
+  bar_figsize:
+    - 8.2
+    - 4.8
+  heatmap_cell_size: 0.96
+  dpi: 140
+font:
+  family: sans-serif
+  sans_serif:
+    - Arial
+    - Helvetica
+    - DejaVu Sans
+  size: 11.5
+  title_size: 12.5
+  label_size: 11.5
+  tick_size: 10.5
+  legend_size: 10.5
+  value_label_size: 9.2
+  heatmap_annotation_size: 9.0
+  colorbar_label_size: 11.0
+colors:
+  dark: '#161E22'
+  axis: '#283236'
+  grid: '#DCE3E5'
+  bad: '#E6EBEC'
+bars:
+  group_width: 0.74
+  single_width: 0.58
+  face_alpha: 0.52
+  edge_alpha: 0.95
+  edge_width: 1.85
+  base_color: '#9BBEC0'
+  highlight_color: '#971B49'
+  highlight_best: true
+  series_colors:
+    - '#9BBEC0'
+    - '#971B49'
+    - '#4C79A2'
+    - '#80587E'
+    - '#CC95A1'
+    - '#BE8747'
+errorbar:
+  enabled: true
+  color: '#283236'
+  alpha: 0.85
+  linewidth: 1.05
+  capsize: 3.0
+  capthick: 1.05
+value_labels:
+  enabled: true
+  format: .3f
+  offset_fraction: 0.032
+heatmap:
+  enabled: true
+  orientation: horizontal
+  cmap_colors:
+    - '#004E51'
+    - '#9BBEC0'
+    - '#FFFFFF'
+    - '#CC95A1'
+    - '#971B49'
+  vmin: -1.0
+  vmax: 1.0
+  value_format: .3f
+  std_format: .3f
+  show_std: true
+  colorbar_ticks:
+    - -1.0
+    - -0.5
+    - 0.0
+    - 0.5
+    - 1.0
+labels:
+  low_entropy: 'Low Entropy'
+  low_energy: 'Low Energy'
+  high_delta_energy: 'High $\Delta$Energy'
+  high_entropy: 'High Entropy'
+  high_energy: 'High Energy'
+  low_delta_energy: 'Low $\Delta$Energy'
+text:
+  title: null
+output:
+  formats:
+    - png
+    - pdf
+  dpi: 300
+  transparent: true
+
+# 统一 Luojia × CityU 柱状图与 Cross-module rounded-porcelain-tile 热力图样式。
+publication:
+  transparent: true
+  spine_width: 2.5
+  frame_color: '#283236'
+  grid_color: '#DCE3E5'
+  grid_alpha: 0.80
+  minor_grid_alpha: 0.0
+  bar_knockout: true
+  bar_edge_color: '#182024'
+  bar_edge_width: 1.95
+  grouped_edge_width: 1.70
+  rounded_tiles: true
+  tile_size: 0.82
+  tile_rounding: 0.12
+  tile_edge_width: 1.60
+  tile_glaze: 0.54
+  best_star: false

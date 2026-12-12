@@ -1,0 +1,77 @@
+data:
+  input: matrix_data.csv
+  source: ''
+figure:
+  figsize:
+    - 6.0
+    - 5.2
+  panel_size:
+    - 4.3
+    - 4.0
+  dpi: 140
+font:
+  family: sans-serif
+  sans_serif:
+    - Arial
+    - Helvetica
+    - DejaVu Sans
+  size: 11.5
+  title_size: 12.5
+  panel_title_size: 10.5
+  label_size: 11.5
+  tick_size: 10.5
+  annotation_size: 11.0
+  panel_annotation_size: 9.0
+  colorbar_label_size: 11.0
+colors:
+  dark: '#161E22'
+  axis: '#283236'
+  bad: '#E6EBEC'
+heatmap:
+  cmap_colors:
+    - '#004E51'
+    - '#9BBEC0'
+    - '#FFFFFF'
+    - '#CC95A1'
+    - '#971B49'
+  vmin: -1.0
+  vmax: 1.0
+  value_format: .3f
+  std_format: .3f
+  show_std: true
+  colorbar_ticks:
+    - -1.0
+    - -0.5
+    - 0.0
+    - 0.5
+    - 1.0
+labels:
+  low_entropy: 'Low Entropy'
+  low_energy: 'Low Energy'
+  high_delta_energy: 'High $\Delta$Energy'
+  high_entropy: 'High Entropy'
+  high_energy: 'High Energy'
+  low_delta_energy: 'Low $\Delta$Energy'
+overview:
+  enabled: true
+  max_panels: 24
+text:
+  title: null
+  subtitle: null
+output:
+  formats:
+    - png
+    - pdf
+  dpi: 300
+  transparent: true
+
+# 统一 Luojia × CityU Cross-module rounded-porcelain-tile correlation matrix 样式。
+publication:
+  transparent: true
+  spine_width: 2.5
+  frame_color: '#283236'
+  rounded_tiles: true
+  tile_size: 0.82
+  tile_rounding: 0.12
+  tile_edge_width: 1.60
+  tile_glaze: 0.54

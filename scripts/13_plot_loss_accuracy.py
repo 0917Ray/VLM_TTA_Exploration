@@ -183,14 +183,10 @@ def _method_label(loss_name, lambda_weight, multiline=True, compact=False):
 
 
 def _effective_ylim(configured_ylim, low, high, default_mult=1.25):
+    """Honor explicit limits; choose automatic limits only when none are set."""
     if not configured_ylim:
         return [0.0, max(high * default_mult, 1.0)]
-    y_min, y_max = float(configured_ylim[0]), float(configured_ylim[1])
-    if low < y_min:
-        y_min = max(0.0, math.floor(low / 5.0) * 5.0)
-    if high + 2.2 > y_max:
-        y_max = math.ceil((high + 4.0) / 5.0) * 5.0
-    return [y_min, y_max]
+    return [float(value) for value in configured_ylim]
 
 
 def _bar_colors(config, is_best, fallback_color):

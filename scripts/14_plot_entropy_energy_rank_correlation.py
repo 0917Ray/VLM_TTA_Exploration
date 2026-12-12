@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Draw two rank-correlation histograms following the scientific bar/distribution style."""
+"""Draw per-pair rank-correlation histograms following the scientific bar/distribution style."""
 from __future__ import annotations
 
-from publication_style import (PUBLICATION_DEFAULTS, publication_config,
-                               save_publication_figure, copy_plot_asset)
+from publication_style import (
+    PUBLICATION_DEFAULTS,
+    copy_plot_asset,
+    publication_config,
+    save_publication_figure,
+)
 
 import argparse
 import csv
 import json
 import math
 from pathlib import Path
-import shutil
+import re
 import statistics
 
 import matplotlib
@@ -22,7 +26,8 @@ import numpy as np
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULTS = dict(publication=dict(PUBLICATION_DEFAULTS),
+DEFAULTS = dict(
+    publication=dict(PUBLICATION_DEFAULTS),
     figsize=[7.2, 4.6],
     dpi=300,
     bins=40,
@@ -42,6 +47,32 @@ DEFAULTS = dict(publication=dict(PUBLICATION_DEFAULTS),
     transparent=True,
 )
 METRICS = {'kendall_tau': 'Kendall tau-b', 'spearman_rho': "Spearman's rank correlation"}
+CRITERION_LABELS = {
+    'low_entropy': 'Low Entropy',
+    'low_energy': 'Low Energy',
+    'high_delta_energy': r'High $\Delta$Energy',
+    'high_entropy': 'High Entropy',
+    'high_energy': 'High Energy',
+    'low_delta_energy': r'Low $\Delta$Energy',
+}
+
+
+DELTA_ENERGY_RE = re.compile(r'^(high|low)_delta_energy_n([1-9]\d*)$')
+
+
+def _criterion_display(c: str) -> str:
+    if c in CRITERION_LABELS:
+        return CRITERION_LABELS[c]
+    match = DELTA_ENERGY_RE.match(c)
+    if match:
+        direction, n_str = match.groups()
+        prefix = 'High' if direction == 'high' else 'Low'
+        return rf'{prefix} $\Delta$Energy (n={n_str})'
+    return c.replace('_', ' ').title()
+
+
+def _pair_display(c_a: str, c_b: str) -> str:
+    return f'{_criterion_display(c_a)} vs {_criterion_display(c_b)}'
 
 
 @publication_config
@@ -119,82 +150,142 @@ def _rc_style(config):
     }
 
 
+def _group_records_by_pair(records):
+    """Group sample_scores rows by criterion pair; preserve legacy single-pair schema."""
+    has_pairs = bool(records) and ('criterion_a' in records[0] and 'criterion_b' in records[0])
+    if not has_pairs:
+        return [(None, None, None, records)]
+    grouped = {}
+    order = []
+    for row in records:
+        c_a = row.get('criterion_a') or 'low_entropy'
+        c_b = row.get('criterion_b') or 'low_energy'
+        pair = row.get('pair') or f'{c_a}__vs__{c_b}'
+        key = (c_a, c_b, pair)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(row)
+    return [(c_a, c_b, pair, grouped[(c_a, c_b, pair)]) for (c_a, c_b, pair) in order]
+
+
 def draw_bundle(directory):
     directory = Path(directory).resolve()
     config = load_config(directory / 'plot_config.yaml')
     metadata = json.loads((directory / 'plot_metadata.json').read_text(encoding='utf-8'))
     with (directory / 'sample_scores.csv').open(newline='', encoding='utf-8') as stream:
         records = list(csv.DictReader(stream))
-    figures, summaries = [], {}
+    groups = _group_records_by_pair(records)
+    multi_pair = len(groups) > 1
+
+    figures = []
+    summaries = {}
+    pair_summaries = {}
     face_rgba = to_rgba(config['color'], config['alpha'])
     edge_rgba = to_rgba(config['color'], config['edge_alpha'])
 
-    for metric, label in METRICS.items():
-        values = [float(row[metric]) for row in records if row[metric] not in ('', 'null', 'None')]
-        if any(not math.isfinite(x) or not -1.000000001 <= x <= 1.000000001 for x in values):
-            raise ValueError(f'Invalid saved correlation: {metric}')
-        mean = statistics.mean(values) if values else None
-        std = statistics.pstdev(values) if values else None
-        summaries[metric] = dict(count=len(records), valid_count=len(values),
-                                 invalid_count=len(records) - len(values), mean=mean, std=std, std_ddof=0)
-        with plt.rc_context(_rc_style(config)):
-            fig, ax = plt.subplots(figsize=config['figsize'])
-            edges = np.linspace(-1.0, 1.0, config['bins'] + 1)
-            counts, _ = np.histogram(values, bins=edges)
-            widths = np.diff(edges) * config['rwidth']
-            centers = edges[:-1] + np.diff(edges) / 2.0
-            ax.bar(
-                centers,
-                counts,
-                width=widths,
-                color=face_rgba,
-                edgecolor=edge_rgba,
-                linewidth=config['edge_width'],
-                zorder=3,
+    for c_a, c_b, pair, subset in groups:
+        pair_stats = {}
+        for metric, label in METRICS.items():
+            values = [float(row[metric]) for row in subset if row[metric] not in ('', 'null', 'None')]
+            if any(not math.isfinite(x) or not -1.000000001 <= x <= 1.000000001 for x in values):
+                raise ValueError(f'Invalid saved correlation: {metric}')
+            mean = statistics.mean(values) if values else None
+            std = statistics.pstdev(values) if values else None
+            stat_dict = dict(
+                count=len(subset),
+                valid_count=len(values),
+                invalid_count=len(subset) - len(values),
+                mean=mean,
+                std=std,
+                std_ddof=0,
             )
-            max_count = int(counts.max()) if len(counts) else 0
-            ax.set_ylim(0, max(max_count * 1.18, 1.0))
-            ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10], min_n_ticks=4))
-            ax.yaxis.set_minor_locator(mticker.AutoMinorLocator(2))
-            ax.grid(True, which='major', axis='y', color=config['grid_color'],
-                    linestyle='--', linewidth=0.75, alpha=config['grid_alpha'])
-            ax.grid(True, which='minor', axis='y', color=config['grid_color'],
-                    linestyle='--', linewidth=0.45, alpha=config['minor_grid_alpha'])
-            ax.grid(False, axis='x')
+            pair_stats[metric] = stat_dict
+            if not multi_pair:
+                summaries[metric] = stat_dict
 
-            if values:
-                ax.axvline(mean, color=config['spine_color'], linestyle='--', linewidth=1.6, alpha=0.9, zorder=4)
-            annotation = (f'mean = {mean:.4f}\nstd = {std:.4f}' if values else 'mean = n/a\nstd = n/a')
-            annotation += f'\nvalid = {len(values)} / {len(records)}'
-            ax.text(
-                0.03, 0.955, annotation,
-                transform=ax.transAxes,
-                va='top',
-                ha='left',
-                fontsize=max(config['fontsize'] - 1.5, 8.5),
-                color=config['text_color'],
-                bbox=dict(facecolor='white', alpha=0.86, edgecolor='none', boxstyle='round,pad=0.3'),
-                zorder=5,
-            )
-            title = metadata['title'] if config['title'] is None else config['title']
-            ax.set(xlabel=label, ylabel='Number of original images', xlim=(-1.04, 1.04))
-            if title:
-                ax.set_title(title, pad=8)
-            for spine in ax.spines.values():
-                spine.set_visible(True)
-                spine.set_linewidth(config['spine_width'])
-                spine.set_edgecolor(config['spine_color'])
-            fig.tight_layout()
-            for fmt in ('png', 'pdf'):
-                target = directory / fmt / f'{metric}_distribution.{fmt}'
-                target.parent.mkdir(parents=True, exist_ok=True)
-                save_publication_figure(fig, target, dpi=config['dpi'], bbox_inches='tight', pad_inches=0.04,
-                            transparent=config['transparent'], config=config)
-                figures.append(str(target.relative_to(directory)))
-            plt.close(fig)
-    (directory / 'manifest.json').write_text(json.dumps(
-        {'figures': figures, 'statistics': summaries, 'std_definition': 'Population std over valid images, ddof=0'},
-        indent=2, allow_nan=False) + '\n', encoding='utf-8')
+            with plt.rc_context(_rc_style(config)):
+                fig, ax = plt.subplots(figsize=config['figsize'])
+                edges = np.linspace(-1.0, 1.0, config['bins'] + 1)
+                counts, _ = np.histogram(values, bins=edges)
+                widths = np.diff(edges) * config['rwidth']
+                centers = edges[:-1] + np.diff(edges) / 2.0
+                ax.bar(
+                    centers,
+                    counts,
+                    width=widths,
+                    color=face_rgba,
+                    edgecolor=edge_rgba,
+                    linewidth=config['edge_width'],
+                    zorder=3,
+                )
+                max_count = int(counts.max()) if len(counts) else 0
+                ax.set_ylim(0, max(max_count * 1.18, 1.0))
+                ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10], min_n_ticks=4))
+                ax.yaxis.set_minor_locator(mticker.AutoMinorLocator(2))
+                ax.grid(
+                    True, which='major', axis='y', color=config['grid_color'],
+                    linestyle='--', linewidth=0.75, alpha=config['grid_alpha'],
+                )
+                ax.grid(
+                    True, which='minor', axis='y', color=config['grid_color'],
+                    linestyle='--', linewidth=0.45, alpha=config['minor_grid_alpha'],
+                )
+                ax.grid(False, axis='x')
+
+                if values:
+                    ax.axvline(mean, color=config['spine_color'], linestyle='--', linewidth=1.6, alpha=0.9, zorder=4)
+                annotation = (f'mean = {mean:.4f}\nstd = {std:.4f}' if values else 'mean = n/a\nstd = n/a')
+                annotation += f'\nvalid = {len(values)} / {len(subset)}'
+                ax.text(
+                    0.03, 0.955, annotation,
+                    transform=ax.transAxes,
+                    va='top',
+                    ha='left',
+                    fontsize=max(config['fontsize'] - 1.5, 8.5),
+                    color=config['text_color'],
+                    bbox=dict(facecolor='white', alpha=0.86, edgecolor='none', boxstyle='round,pad=0.3'),
+                    zorder=5,
+                )
+                base_title = metadata.get('title', '') if config['title'] is None else config['title']
+                if c_a and c_b and base_title:
+                    title = f'{_pair_display(c_a, c_b)}\n{base_title}'
+                elif c_a and c_b and config['title'] is None:
+                    title = _pair_display(c_a, c_b)
+                else:
+                    title = base_title
+                ax.set(xlabel=label, ylabel='Number of original images', xlim=(-1.04, 1.04))
+                if title:
+                    ax.set_title(title, pad=8)
+                for spine in ax.spines.values():
+                    spine.set_visible(True)
+                    spine.set_linewidth(config['spine_width'])
+                    spine.set_edgecolor(config['spine_color'])
+                fig.tight_layout()
+                stem = f'{metric}__{pair}_distribution' if multi_pair else f'{metric}_distribution'
+                for fmt in ('png', 'pdf'):
+                    target = directory / fmt / f'{stem}.{fmt}'
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    save_publication_figure(
+                        fig, target, dpi=config['dpi'], bbox_inches='tight', pad_inches=0.04,
+                        transparent=config['transparent'], config=config,
+                    )
+                    figures.append(str(target.relative_to(directory)))
+                plt.close(fig)
+        if pair is not None:
+            pair_summaries[pair] = pair_stats
+
+    manifest = {
+        'figures': figures,
+        'statistics': summaries if not multi_pair else pair_summaries,
+        'std_definition': 'Population std over valid images, ddof=0',
+    }
+    if pair_summaries:
+        manifest['pair_statistics'] = pair_summaries
+    (directory / 'manifest.json').write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + '\n',
+        encoding='utf-8',
+    )
     return figures
 
 
@@ -214,12 +305,15 @@ def redraw_run_tasks(run_dir, config_path):
     run_dir = Path(run_dir).resolve()
     config_path = Path(config_path).resolve()
     load_config(config_path)
-    bundles = sorted(
-        p.parent.parent / 'plots'
-        for p in run_dir.rglob('COMPLETED.json')
-        if p.parent.name == 'metadata' and p.parent.parent.name.startswith('seed_')
-        and (p.parent.parent / 'plots/sample_scores.csv').is_file()
-    )
+    bundles = []
+    for marker in sorted(run_dir.rglob('COMPLETED.json')):
+        if marker.parent.name != 'metadata' or not marker.parent.parent.name.startswith('seed_'):
+            continue
+        task_root = marker.parent.parent
+        for candidate in (task_root / 'plots/distributions', task_root / 'plots'):
+            if (candidate / 'sample_scores.csv').is_file():
+                bundles.append(candidate)
+                break
     if not bundles:
         raise ValueError(f'No completed task plot bundles found in {run_dir}')
     total_figures = 0
@@ -242,7 +336,7 @@ def main(argv=None):
     parser.add_argument('--scores', type=Path, help='Task metrics/sample_scores.csv')
     parser.add_argument('--config', type=Path, default=ROOT / 'configs/visualization/14_entropy_energy_rank_correlation.yaml')
     parser.add_argument('--output-dir', type=Path)
-    parser.add_argument('--title', default='Entropy / Energy view-ranking agreement')
+    parser.add_argument('--title', default='View-selection rank correlation agreement')
     args = parser.parse_args(argv)
     if args.run_dir:
         if args.bundle or args.scores or args.output_dir:
