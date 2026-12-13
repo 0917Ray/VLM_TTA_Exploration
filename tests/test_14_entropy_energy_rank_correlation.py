@@ -234,10 +234,13 @@ class RankCorrelationTests(unittest.TestCase):
                     'views: [1]', 'views: [4, 4]', 'views: [true]', 'seeds: [true]',
                     'tau: .nan', 'devices: [cpu, "cpu:0"]', 'limit: 0', 'unknown: 1',
                     'n: 0', 'n: true', 'n: [1, 1]', 'n: []',
+                    'mask_p: 0', 'mask_p: -0.1', 'mask_p: 1.2', 'mask_p: true',
+                    'mask_p: [0.1, 0.1]', 'mask_p: []',
                     'selection_criteria: [low_entropy]',
                     'selection_criteria: [low_entropy, low_entropy]',
                     'selection_criteria: [low_entropy, invalid_rule]',
                     'selection_criteria: [high_delta_energy, high_delta_energy_n3]\nn: [3]',
+                    'selection_criteria: [low_delta_energy2, low_delta_energy2_p0p1]\nmask_p: [0.1]',
                 ):
                     path.write_text('devices: [cpu]\n' + field + '\n')
                     with self.subTest(field=field), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -455,6 +458,86 @@ class RankCorrelationTests(unittest.TestCase):
             # 3 pairs x 2 metrics x 2 formats (png, pdf) = 12 files
             self.assertEqual(len(figures), 12)
             self.assertTrue(all((bundle / p).stat().st_size > 0 for p in figures))
+
+    def test_delta_energy2_exact_formula_multi_p_expansion_and_labels(self):
+        gen = torch.Generator().manual_seed(2026)
+        raw_img = torch.randn(4, 10, generator=gen, dtype=torch.float64)
+        image_features = raw_img / raw_img.norm(dim=-1, keepdim=True)
+        raw_txt = torch.randn(5, 10, generator=gen, dtype=torch.float64)
+        text_features = raw_txt / raw_txt.norm(dim=-1, keepdim=True)
+        alpha = 100.0
+        tau = 1.5
+        logits = alpha * (image_features @ text_features.T)
+
+        # p = 1.0 keeps all D=10 features, so E2 == E0 and Delta E2 == 0 identically.
+        full_keep = experiment.delta_energy2_per_view(
+            image_features, text_features, logit_scale_exp=alpha, tau=tau, mask_p=1.0,
+        )
+        torch.testing.assert_close(full_keep, torch.zeros(4, dtype=torch.float64), atol=1e-12, rtol=0.0)
+
+        res = experiment.compute_view_rankings(
+            logits,
+            tau=tau,
+            selection_criteria=['low_entropy', 'low_delta_energy2', 'high_delta_energy2'],
+            mask_p=[0.1, 0.3],
+            image_features=image_features,
+            text_features=text_features,
+            logit_scale_exp=alpha,
+        )
+        self.assertEqual(
+            res['selection_criteria'],
+            [
+                'low_entropy',
+                'low_delta_energy2_p0p1',
+                'low_delta_energy2_p0p3',
+                'high_delta_energy2_p0p1',
+                'high_delta_energy2_p0p3',
+            ],
+        )
+        self.assertEqual(res['mask_p_values'], [0.1, 0.3])
+
+        # Verify exact 5-step formula per view for p=0.1 (keep 1 dim) and p=0.3 (keep 3 dims).
+        for p_val, slug, keep_k in ((0.1, '0p1', 1), (0.3, '0p3', 3)):
+            crit_low = f'low_delta_energy2_p{slug}'
+            crit_high = f'high_delta_energy2_p{slug}'
+            for v_idx in range(4):
+                z_i = image_features[v_idx]
+                s_vec = alpha * (z_i @ text_features.T)
+                top1 = int(torch.argsort(s_vec, descending=True, stable=True)[0].item())
+                h1 = text_features[top1]
+                z_p = z_i * h1
+                keep_idx = torch.argsort(z_p, descending=True, stable=True)[:keep_k]
+                m_prime = torch.zeros_like(z_i)
+                m_prime[keep_idx] = 1.0
+                s_prime = alpha * ((z_i * m_prime) @ text_features.T)
+                e0 = -(s_vec / tau).logsumexp(dim=0).item()
+                e2 = -(s_prime / tau).logsumexp(dim=0).item()
+                expected = e2 - e0
+                self.assertAlmostEqual(res['scores'][crit_low][v_idx], expected, places=11)
+                self.assertAlmostEqual(res['scores'][crit_high][v_idx], expected, places=11)
+
+            by_pair = {(p['criterion_a'], p['criterion_b']): p for p in res['pairwise']}
+            self.assertAlmostEqual(by_pair[(crit_low, crit_high)]['kendall_tau'], -1.0)
+            self.assertAlmostEqual(by_pair[(crit_low, crit_high)]['spearman_rho'], -1.0)
+
+        # Missing feature tensors must raise ValueError when delta_energy2 is requested.
+        with self.assertRaises(ValueError):
+            experiment.compute_view_rankings(
+                logits, tau=tau, selection_criteria=['low_entropy', 'low_delta_energy2'], mask_p=0.1,
+            )
+
+        # Verify Markdown and plot display labels.
+        self.assertEqual(experiment.criterion_label('high_delta_energy2_p0p1'), 'High ΔEnergy₂ (p=10%)')
+        self.assertEqual(experiment.criterion_label('low_delta_energy2_p0p05'), 'Low ΔEnergy₂ (p=5%)')
+        mat_cfg = matrix_plots.load_config(ROOT / 'configs/visualization/14_correlation_matrix.yaml')
+        self.assertEqual(
+            matrix_plots._display_label('high_delta_energy2_p0p1', mat_cfg, multiline=False),
+            r'High $\Delta$Energy$_2$ (p=10%)',
+        )
+        self.assertEqual(
+            matrix_plots._display_label('low_delta_energy2_p0p25', mat_cfg, multiline=True),
+            'Low $\\Delta$Energy$_2$\n(p=25%)',
+        )
 
 
 if __name__ == '__main__':

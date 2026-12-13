@@ -179,7 +179,7 @@ def average_seeds(rows: list[dict], seeds: list[int], *, extra_keys=()) -> list[
     for row in rows:
         normalized = {'metric': 'energy', 'quantity': 'delta',
                       'selection_key': 'default', 'selection_count': None,
-                      'selection_criterion': 'low_entropy', **row}
+                      'selection_criterion': 'low_entropy', 'mask_p': None, **row}
         grouped.setdefault(tuple(normalized[k] for k in keys), []).append(row)
     output = []
     for identity, group in grouped.items():
@@ -496,6 +496,7 @@ def run_tasks(args, specs, *, task_runner=None, entrypoint=None, summary_writer=
         getattr(args, 'loss_functions', []).index(r['loss_function'])
         if 'loss_function' in r and r['loss_function'] in getattr(args, 'loss_functions', []) else 0,
         -1.0 if r.get('lambda_weight') is None else float(r['lambda_weight']),
+        -1.0 if r.get('mask_p') is None else float(r['mask_p']),
     ))
     summary_writer(args.output_root, completed_rows, args.seeds, complete=True)
     if result_writer is not None:

@@ -54,10 +54,13 @@ CRITERION_LABELS = {
     'high_entropy': 'High Entropy',
     'high_energy': 'High Energy',
     'low_delta_energy': r'Low $\Delta$Energy',
+    'high_delta_energy2': r'High $\Delta$Energy$_2$',
+    'low_delta_energy2': r'Low $\Delta$Energy$_2$',
 }
 
 
 DELTA_ENERGY_RE = re.compile(r'^(high|low)_delta_energy_n([1-9]\d*)$')
+DELTA_ENERGY2_RE = re.compile(r'^(high|low)_delta_energy2_p(\d+(?:p\d+)?)$')
 
 
 def _criterion_display(c: str) -> str:
@@ -68,6 +71,12 @@ def _criterion_display(c: str) -> str:
         direction, n_str = match.groups()
         prefix = 'High' if direction == 'high' else 'Low'
         return rf'{prefix} $\Delta$Energy (n={n_str})'
+    match2 = DELTA_ENERGY2_RE.match(c)
+    if match2:
+        direction, p_slug = match2.groups()
+        prefix = 'High' if direction == 'high' else 'Low'
+        pct = round(float(p_slug.replace('p', '.')) * 100.0, 4)
+        return rf'{prefix} $\Delta$Energy$_2$ (p={pct:g}%)'
     return c.replace('_', ' ').title()
 
 

@@ -26,6 +26,8 @@ SELECTION_LABELS = {
     'low_entropy': 'low entropy',
     'low_energy': 'low energy',
     'high_delta_energy': 'high delta energy',
+    'low_delta_energy2': 'low delta energy 2',
+    'high_delta_energy2': 'high delta energy 2',
     'high_entropy': 'high entropy',
     'high_energy': 'high energy',
 }
@@ -33,9 +35,20 @@ SHORT_SELECTION_LABELS = {
     'low_entropy': 'low H',
     'low_energy': 'low E',
     'high_delta_energy': 'high ΔE',
+    'low_delta_energy2': 'low ΔE₂',
+    'high_delta_energy2': 'high ΔE₂',
     'high_entropy': 'high H',
     'high_energy': 'high E',
 }
+DELTA_ENERGY2_SELECTION_CRITERIA = ('low_delta_energy2', 'high_delta_energy2')
+DELTA_ENERGY2_SELECTION_RE = re.compile(r'^(low|high)_delta_energy2_p(\d+(?:p\d+)?)$')
+DELTA_ENERGY2_LOSSES = (
+    'delta_energy2',
+    'entropy_plus_delta_energy2',
+    'neg_delta_energy2',
+    'entropy_minus_delta_energy2',
+    'entropy_plus_exp_neg_delta_energy2',
+)
 LOSS_LABELS = {
     'entropy': 'H',
     'entropy_minus_delta_energy': 'H − λΔE',
@@ -44,6 +57,11 @@ LOSS_LABELS = {
     'energy': 'E',
     'entropy_plus_energy': 'H + λE',
     'entropy_plus_exp_energy': 'H + λ exp(E)',
+    'delta_energy2': 'ΔE₂',
+    'entropy_plus_delta_energy2': 'H + λΔE₂',
+    'neg_delta_energy2': '−ΔE₂',
+    'entropy_minus_delta_energy2': 'H − λΔE₂',
+    'entropy_plus_exp_neg_delta_energy2': 'H + λ exp(−ΔE₂)',
 }
 SHORT_LOSS_LABELS = {
     'entropy': 'H',
@@ -53,6 +71,11 @@ SHORT_LOSS_LABELS = {
     'energy': 'E',
     'entropy_plus_energy': 'H+λE',
     'entropy_plus_exp_energy': 'H+λe^E',
+    'delta_energy2': 'ΔE₂',
+    'entropy_plus_delta_energy2': 'H+λΔE₂',
+    'neg_delta_energy2': '−ΔE₂',
+    'entropy_minus_delta_energy2': 'H−λΔE₂',
+    'entropy_plus_exp_neg_delta_energy2': 'H+λe^−ΔE₂',
 }
 LEGACY_LOSS_LABELS = {
     'entropy_plus_delta_energy': 'H + λΔE',
@@ -131,14 +154,69 @@ def load_config(path):
     return config
 
 
+def _parse_optional_mask_p(raw) -> float | None:
+    if raw in (None, '', 'null', 'None'):
+        return None
+    val = round(float(raw), 6)
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise ValueError(f'Invalid mask_p: {raw!r}')
+    return val
+
+
+def _format_mask_p_slug(p_val: float) -> str:
+    return f'{round(float(p_val), 6):.6f}'.rstrip('0').rstrip('.').replace('.', 'p')
+
+
+def _format_mask_p_percent(p_val: float) -> str:
+    pct = round(float(p_val) * 100.0, 4)
+    return f'{pct:g}%'
+
+
+def _is_valid_selection_criterion(criterion: str) -> bool:
+    return criterion in SELECTION_LABELS or DELTA_ENERGY2_SELECTION_RE.match(criterion) is not None
+
+
+def _selection_sort_key(criterion: str) -> tuple[int, float, str]:
+    if criterion in SELECTION_LABELS:
+        return (list(SELECTION_LABELS).index(criterion), -1.0, criterion)
+    match = DELTA_ENERGY2_SELECTION_RE.match(criterion)
+    if match:
+        direction, p_slug = match.groups()
+        base = f'{direction}_delta_energy2'
+        p_val = float(p_slug.replace('p', '.'))
+        return (list(SELECTION_LABELS).index(base), p_val, criterion)
+    return (len(SELECTION_LABELS), 0.0, criterion)
+
+
+def _selection_label(criterion: str, *, short: bool = False) -> str:
+    table = SHORT_SELECTION_LABELS if short else SELECTION_LABELS
+    if criterion in table:
+        return table[criterion]
+    match = DELTA_ENERGY2_SELECTION_RE.match(criterion)
+    if match:
+        direction, p_slug = match.groups()
+        base = f'{direction}_delta_energy2'
+        pct = _format_mask_p_percent(float(p_slug.replace('p', '.')))
+        if short:
+            return f'{SHORT_SELECTION_LABELS[base]} ({pct})'
+        return f'{SELECTION_LABELS[base]} (p={pct})'
+    raise ValueError(f'Unknown selection_criterion: {criterion}')
+
+
 def chart_rows(averages):
     """Convert saved fractions to percentages; retain undefined single-seed errors."""
     rows = []
+    distinct_ps = {
+        p for p in (_parse_optional_mask_p(item.get('mask_p')) for item in averages)
+        if p is not None
+    }
+    multi_p = len(distinct_ps) > 1
     for item in averages:
         name, weight = item['loss_function'], item['lambda_weight']
+        raw_p = _parse_optional_mask_p(item.get('mask_p'))
         selection_key = item.get('selection_key') or 'default'
         criterion = item.get('selection_criterion', 'low_entropy')
-        if criterion not in SELECTION_LABELS:
+        if not _is_valid_selection_criterion(criterion):
             raise ValueError(f'Unknown selection_criterion: {criterion}')
         if name not in ALL_LOSS_LABELS:
             raise ValueError(f'Unknown loss: {name}')
@@ -152,14 +230,21 @@ def chart_rows(averages):
         if (count == 1 and error is not None) or (count > 1 and
                 (error is None or not math.isfinite(error) or error < 0)):
             raise ValueError('Expected sample SD for multiple seeds and null for one seed')
+        eff_criterion = (
+            f'{criterion}_p{_format_mask_p_slug(raw_p)}'
+            if (multi_p and criterion in DELTA_ENERGY2_SELECTION_CRITERIA and raw_p is not None)
+            else criterion
+        )
+        loss_p = raw_p if (multi_p and name in DELTA_ENERGY2_LOSSES and raw_p is not None) else None
         group_values = {
             **{k: item[k] for k in ('dataset', 'model', 'learning_rate', 'tau', 'n')},
             'selection_key': selection_key,
-            'selection_criterion': criterion,
+            'selection_criterion': eff_criterion,
         }
         rows.append({**group_values,
                      'loss_function': name, 'lambda_weight': weight,
-                     'label': ALL_LOSS_LABELS[name] + (f'\nλ={weight:g}' if weight is not None else ''),
+                     'mask_p': raw_p, 'loss_p': loss_p,
+                     'label': _method_label(name, weight, loss_p, multiline=True),
                      'seed_count': count, 'seeds': json.dumps(seeds),
                      'samples_per_seed': json.dumps(item['samples_per_seed']),
                      'accuracy_percent': value * 100,
@@ -170,23 +255,41 @@ def chart_rows(averages):
     return rows
 
 
-def _loss_sort_key(loss_name, lambda_weight):
-    return (list(ALL_LOSS_LABELS).index(loss_name), float(lambda_weight) if lambda_weight not in ('', None) else -1.0)
+def _loss_sort_key(loss_name, lambda_weight, loss_p=None):
+    p_val = _parse_optional_mask_p(loss_p)
+    return (
+        list(ALL_LOSS_LABELS).index(loss_name),
+        float(lambda_weight) if lambda_weight not in ('', None) else -1.0,
+        p_val if p_val is not None else -1.0,
+    )
 
 
-def _method_label(loss_name, lambda_weight, multiline=True, compact=False):
+def _method_label(loss_name, lambda_weight, loss_p=None, multiline=True, compact=False):
     base_label = ALL_SHORT_LOSS_LABELS[loss_name] if compact else ALL_LOSS_LABELS[loss_name]
-    if lambda_weight in ('', None):
+    p_val = _parse_optional_mask_p(loss_p)
+    parts = []
+    if lambda_weight not in ('', None):
+        parts.append(f'λ={float(lambda_weight):g}')
+    if p_val is not None:
+        parts.append(f'p={_format_mask_p_percent(p_val)}')
+    if not parts:
         return base_label
-    weight = float(lambda_weight)
-    return f'{base_label}\nλ={weight:g}' if multiline else f'{base_label} (λ={weight:g})'
+    if multiline:
+        joiner = '\n' if compact and len(parts) > 1 else ', '
+        return f'{base_label}\n{joiner.join(parts)}'
+    return f"{base_label} ({', '.join(parts)})"
 
 
 def _effective_ylim(configured_ylim, low, high, default_mult=1.25):
-    """Honor explicit limits; choose automatic limits only when none are set."""
+    """Honor explicit limits when data fits; expand gracefully only when data falls outside."""
     if not configured_ylim:
         return [0.0, max(high * default_mult, 1.0)]
-    return [float(value) for value in configured_ylim]
+    y_min, y_max = float(configured_ylim[0]), float(configured_ylim[1])
+    if low < y_min:
+        y_min = max(0.0, math.floor((low - 3.0) / 5.0) * 5.0)
+    if high + 2.2 > y_max:
+        y_max = max(y_min + 5.0, math.ceil((high + 4.0) / 5.0) * 5.0)
+    return [y_min, y_max]
 
 
 def _bar_colors(config, is_best, fallback_color):
@@ -250,27 +353,27 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
     for row in normalized_rows:
         parent_groups.setdefault(tuple(row[k] for k in parent_keys), []).append(row)
     for identity, group in parent_groups.items():
-        criteria = [c for c in SELECTION_LABELS if any(r['selection_criterion'] == c for r in group)]
+        criteria = sorted({r['selection_criterion'] for r in group}, key=_selection_sort_key)
         if len(criteria) < 2:
             continue
-        triples = [(r['selection_criterion'], r['loss_function'], r['lambda_weight'] or '') for r in group]
-        if len(set(triples)) != len(triples):
+        quads = [(r['selection_criterion'], r['loss_function'], r['lambda_weight'] or '', r.get('loss_p') or '') for r in group]
+        if len(set(quads)) != len(quads):
             raise ValueError('Duplicate selection_criterion/loss/lambda bars in combined accuracy comparison')
         if len({(r['seeds'], r['samples_per_seed'], r['seed_count']) for r in group}) != 1:
             raise ValueError('Combined comparison requires identical seeds and sample counts across selection criteria')
         if len({float(r['zero_shot_percent']) for r in group}) != 1:
             raise ValueError('Combined comparison requires a shared zero-shot baseline')
-        methods = sorted({(r['loss_function'], r['lambda_weight'] or '') for r in group},
-                         key=lambda pair: _loss_sort_key(pair[0], pair[1]))
-        by_cell = {(r['selection_criterion'], r['loss_function'], r['lambda_weight'] or ''): r for r in group}
+        methods = sorted({(r['loss_function'], r['lambda_weight'] or '', r.get('loss_p') or '') for r in group},
+                         key=lambda m: _loss_sort_key(m[0], m[1], m[2]))
+        by_cell = {(r['selection_criterion'], r['loss_function'], r['lambda_weight'] or '', r.get('loss_p') or ''): r for r in group}
         count = int(group[0]['seed_count'])
         highlight_mode = config['bars']['color_mode'] == 'highlight_max'
         total_slots = len(methods) * len(criteria)
         max_sub_chars = max(
             [
-                *(len(line) for name, weight in methods
-                  for line in _method_label(name, weight, multiline=True, compact=True).splitlines()),
-                *(len(SHORT_SELECTION_LABELS[c]) for c in criteria),
+                *(len(line) for name, weight, lp in methods
+                  for line in _method_label(name, weight, lp, multiline=True, compact=True).splitlines()),
+                *(len(_selection_label(c, short=True)) for c in criteria),
             ],
             default=1,
         )
@@ -284,24 +387,24 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
         for mode in combined_cfg['modes']:
             if mode == 'loss':
                 x_items = methods
-                x_labels = [_method_label(name, weight, multiline=True) for name, weight in methods]
+                x_labels = [_method_label(name, weight, lp, multiline=True) for name, weight, lp in methods]
                 series_items = criteria
-                series_labels = [SELECTION_LABELS[c] for c in criteria]
-                sub_labels = [SHORT_SELECTION_LABELS[c] for c in criteria]
-                series_colors = [combined_cfg['colors'][list(SELECTION_LABELS).index(c) % len(combined_cfg['colors'])]
+                series_labels = [_selection_label(c) for c in criteria]
+                sub_labels = [_selection_label(c, short=True) for c in criteria]
+                series_colors = [combined_cfg['colors'][_selection_sort_key(c)[0] % len(combined_cfg['colors'])]
                                  for c in criteria]
-                lookup = lambda x_item, s_item: by_cell.get((s_item, x_item[0], x_item[1]))
+                lookup = lambda x_item, s_item: by_cell.get((s_item, x_item[0], x_item[1], x_item[2]))
                 suffix = 'all_by_loss'
                 mode_title = 'grouped by loss'
             else:
                 x_items = criteria
-                x_labels = [SELECTION_LABELS[c] for c in criteria]
+                x_labels = [_selection_label(c) for c in criteria]
                 series_items = methods
-                series_labels = [_method_label(name, weight, multiline=False) for name, weight in methods]
-                sub_labels = [_method_label(name, weight, multiline=True, compact=True) for name, weight in methods]
+                series_labels = [_method_label(name, weight, lp, multiline=False) for name, weight, lp in methods]
+                sub_labels = [_method_label(name, weight, lp, multiline=True, compact=True) for name, weight, lp in methods]
                 palette = config['bars']['colors']
                 series_colors = [palette[idx % len(palette)] for idx in range(len(methods))]
-                lookup = lambda x_item, s_item: by_cell.get((x_item, s_item[0], s_item[1]))
+                lookup = lambda x_item, s_item: by_cell.get((x_item, s_item[0], s_item[1], s_item[2]))
                 suffix = 'all_by_selection_criterion'
                 mode_title = 'grouped by selection criterion'
 
@@ -386,12 +489,14 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
             right_bar_edge = (n_groups - 1) + 0.5 * group_width - 0.5 * (slot - bar_width)
             edge_pad = min(0.16, 0.45 * bar_width)
             axis.set_xlim(left_bar_edge - edge_pad, right_bar_edge + edge_pad)
+            max_sub_lines = max((len(lbl.splitlines()) for lbl in bar_tick_labels), default=1)
             if highlight_mode:
                 axis.set_xticks(bar_ticks, bar_tick_labels, rotation=config['axis']['x_tick_rotation'],
                                 fontsize=combined_cfg['sublabel_fontsize'])
                 axis.tick_params(axis='x', pad=3)
+                group_label_y = -0.14 - 0.045 * max(0, max_sub_lines - 2)
                 for g_idx, g_label in enumerate(x_labels):
-                    axis.text(g_idx, -0.14, g_label, transform=axis.get_xaxis_transform(),
+                    axis.text(g_idx, group_label_y, g_label, transform=axis.get_xaxis_transform(),
                               ha='center', va='top', fontsize=config['axis']['fontsize'], fontweight='bold',
                               color='#22252A')
                 for g_idx in range(1, n_groups):
@@ -418,7 +523,10 @@ def _generate_combined_plots(normalized_rows, config, output, filenames, files):
             has_multiline_group = any('\n' in g_label for g_label in x_labels)
             left_margin = min(0.10, 0.62 / shared_width)
             right_margin = 1.0 - min(0.03, 0.12 / shared_width)
-            bottom_margin = (0.205 if has_multiline_group else 0.175) if highlight_mode else (0.165 if has_multiline_group else 0.13)
+            bottom_margin = (
+                (0.205 if has_multiline_group else 0.175) + 0.035 * max(0, max_sub_lines - 2)
+                if highlight_mode else (0.165 if has_multiline_group else 0.13)
+            )
             fig.subplots_adjust(left=left_margin, right=right_margin,
                                 bottom=bottom_margin, top=0.885)
             stem_parts = (dataset, model, lr, tau, n,
@@ -442,20 +550,19 @@ def generate_plots(config_path, data_path=None, output_dir=None):
         row = dict(raw_row)
         row['selection_key'] = row.get('selection_key') or 'default'
         row['selection_criterion'] = row.get('selection_criterion') or 'low_entropy'
-        if row['selection_criterion'] not in SELECTION_LABELS:
+        if not _is_valid_selection_criterion(row['selection_criterion']):
             raise ValueError(f"Unknown selection_criterion: {row['selection_criterion']}")
         normalized_rows.append(row)
         groups.setdefault(tuple(row[k] for k in GROUP_KEYS), []).append(row)
     files, filenames = [], set()
     for identity, group in groups.items():
-        if len({(r['loss_function'], r['lambda_weight']) for r in group}) != len(group):
+        if len({(r['loss_function'], r['lambda_weight'], r.get('loss_p') or '') for r in group}) != len(group):
             raise ValueError('Duplicate loss/lambda bars in an accuracy comparison')
         if len({(r['seeds'], r['samples_per_seed'], r['seed_count']) for r in group}) != 1:
             raise ValueError('Compare losses only with identical seeds and sample counts')
         if len({float(r['zero_shot_percent']) for r in group}) != 1:
             raise ValueError('Losses in one comparison must share the zero-shot baseline')
-        group.sort(key=lambda r: (list(ALL_LOSS_LABELS).index(r['loss_function']),
-                                 float(r['lambda_weight']) if r['lambda_weight'] else -1))
+        group.sort(key=lambda r: _loss_sort_key(r['loss_function'], r['lambda_weight'], r.get('loss_p')))
         count = int(group[0]['seed_count'])
         values = [float(r['accuracy_percent']) for r in group]
         errors = [None if r['seed_std_percent'] == '' else float(r['seed_std_percent']) for r in group]

@@ -17,7 +17,7 @@ DIMENSIONS = ('method', 'model', 'dataset', 'learning_rate', 'tta_steps', 'promp
               'only_origin', 'selection_key', 'selection_mode', 'selection_value',
               'selection_fraction', 'selection_count', 'selection_criterion', 'matrix_scope',
               'full_prompt_class_index', 'precision', 'n', 'tau', 'loss_function', 'lambda_weight',
-              'bin_size')
+              'mask_p', 'bin_size')
 
 
 def export_rows(path, rows):

@@ -1,4 +1,4 @@
-# 多种增广视图筛选凭据（low_entropy / low_energy / high_delta_energy 等）× 七种 loss 的一步 episodic TPT；预测和测量使用原图。
+# 多种增广视图筛选凭据（low_entropy / low_energy / high_delta_energy / low_delta_energy2 / high_delta_energy2 等）× 多种 TPT loss 的一步 episodic TPT；预测和测量使用原图。
 data_root: data/raw
 class_index: configs/visualization/imagenet_class_index.json
 class_names: configs/evaluation/imagenet_classes_tpt.json
@@ -32,6 +32,8 @@ selection_criteria:                    # 增广视图筛选凭据；启用 ≥2 
   - low_entropy
   - low_energy
   - high_delta_energy
+  - low_delta_energy2
+  - high_delta_energy2
   # - high_entropy
   # - high_energy
 loss_functions:                         # 每个 loss 独立参与任务切分
@@ -42,19 +44,28 @@ loss_functions:                         # 每个 loss 独立参与任务切分
   # - energy
   # - entropy_plus_energy
   # - entropy_plus_exp_energy
-lambdas:                               # 仅四个混合 loss 扫描此项；其余三个纯目标不重复
+  - delta_energy2
+  - entropy_plus_delta_energy2
+  - neg_delta_energy2
+  - entropy_minus_delta_energy2
+  # - entropy_plus_exp_neg_delta_energy2
+lambdas:                               # 混合 loss 扫描此项；纯目标不重复
   # - 1.0
   - 2.0
   # - 3.0
   - 4.0
   # - 5.0
-tau: 1.0                               # Energy 温度，作用于能量视图筛选、训练 E / ΔE 和评测 Energy
-n:                                     # 仅选前 n 大类别，各独立处理后平均 n 项；每项 Energy 内仍对全部 K 类求和
+tau: 1.0                               # Energy 温度，作用于能量视图筛选、训练 E / ΔE / ΔE₂ 和评测 Energy
+n:                                     # ΔE₁ 仅选前 n 大类别，各独立处理后平均 n 项；与 n 无关的目标自动跨 n 合并执行一次
   - 1
   # - 2
   - 3
   # - 4
   - 5
+mask_p:                                # ΔE₂ 特征掩码保留比例 p ∈ (0, 1]（默认 10%，即 0.1；支持多个比例对比，非 ΔE₂ 任务不重复跑）
+  - 0.1
+  # - 0.05
+  # - 0.2
 views: 64
 gpu_augment: false                     # true 时改用 GPU transforms.v2 加速多视图生成（默认 false 严格对齐原版 PIL）
 selection_fractions: false              # 按比例筛选视图；与 selection_counts 二选一

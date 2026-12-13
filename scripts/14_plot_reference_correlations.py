@@ -40,8 +40,16 @@ DEFAULT_LABELS = {
     'high_entropy': 'High Entropy',
     'high_energy': 'High Energy',
     'low_delta_energy': r'Low $\Delta$Energy',
+    'high_delta_energy2': r'High $\Delta$Energy$_2$',
+    'low_delta_energy2': r'Low $\Delta$Energy$_2$',
 }
 DELTA_ENERGY_RE = re.compile(r'^(high|low)_delta_energy_n([1-9]\d*)$')
+DELTA_ENERGY2_RE = re.compile(r'^(high|low)_delta_energy2_p(\d+(?:p\d+)?)$')
+
+
+def _format_p_percent(p_slug: str) -> str:
+    pct = round(float(p_slug.replace('p', '.')) * 100.0, 4)
+    return f'{pct:g}%'
 
 DEFAULTS = {
     'publication': dict(PUBLICATION_DEFAULTS),
@@ -247,6 +255,14 @@ def _display_label(criterion: str, config: dict, *, multiline: bool = False) -> 
             if multiline:
                 return rf'{prefix} $\Delta$Energy' + f'\n(n={n_str})'
             return rf'{prefix} $\Delta$Energy (n={n_str})'
+        match2 = DELTA_ENERGY2_RE.match(criterion)
+        if match2:
+            direction, p_slug = match2.groups()
+            prefix = 'High' if direction == 'high' else 'Low'
+            pct_str = _format_p_percent(p_slug)
+            if multiline:
+                return rf'{prefix} $\Delta$Energy$_2$' + f'\n(p={pct_str})'
+            return rf'{prefix} $\Delta$Energy$_2$ (p={pct_str})'
         label = criterion.replace('_', ' ').title()
     if multiline and ' ' in label and '\n' not in label:
         parts = label.split(' ', 1)

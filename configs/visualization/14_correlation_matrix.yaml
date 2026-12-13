@@ -52,6 +52,8 @@ labels:
   high_entropy: 'High Entropy'
   high_energy: 'High Energy'
   low_delta_energy: 'Low $\Delta$Energy'
+  high_delta_energy2: 'High $\Delta$Energy$_2$'
+  low_delta_energy2: 'Low $\Delta$Energy$_2$'
 overview:
   enabled: true
   max_panels: 24

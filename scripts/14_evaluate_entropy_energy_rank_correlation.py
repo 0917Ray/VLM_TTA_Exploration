@@ -46,11 +46,15 @@ SELECTION_CRITERIA = {
     'high_entropy': 'highest per-view prediction entropy H_v = -sum(p * ln p)',
     'high_energy': 'highest per-view free energy E_v = -tau * logsumexp(z_v / tau)',
     'low_delta_energy': 'lowest per-view marginal energy gap Delta E_v = E_{1,v}(n) - E_{0,v} (expanded per n into low_delta_energy_n<k>)',
+    'high_delta_energy2': 'highest per-view feature-masking energy gap Delta E_{2,v}(p) = E_{2,v}(p) - E_{0,v} (expanded per mask_p into high_delta_energy2_p<slug>)',
+    'low_delta_energy2': 'lowest per-view feature-masking energy gap Delta E_{2,v}(p) = E_{2,v}(p) - E_{0,v} (expanded per mask_p into low_delta_energy2_p<slug>)',
 }
 DEFAULT_SELECTION_CRITERIA = ['low_entropy', 'low_energy', 'high_delta_energy']
 DEFAULT_REFERENCE_CRITERIA = ['low_entropy', 'low_energy']
 DELTA_ENERGY_BASES = ('high_delta_energy', 'low_delta_energy')
 DELTA_ENERGY_PATTERN = re.compile(r'^(high|low)_delta_energy_n([1-9]\d*)$')
+DELTA_ENERGY2_BASES = ('high_delta_energy2', 'low_delta_energy2')
+DELTA_ENERGY2_PATTERN = re.compile(r'^(high|low)_delta_energy2_p(\d+(?:p\d+)?)$')
 
 CRITERION_MD_LABELS = {
     'low_entropy': 'Low Entropy',
@@ -59,6 +63,8 @@ CRITERION_MD_LABELS = {
     'high_entropy': 'High Entropy',
     'high_energy': 'High Energy',
     'low_delta_energy': 'Low ΔEnergy',
+    'high_delta_energy2': 'High ΔEnergy₂',
+    'low_delta_energy2': 'Low ΔEnergy₂',
 }
 METRIC_NAMES = ('kendall_tau', 'spearman_rho')
 METRIC_LABELS = {
@@ -83,6 +89,7 @@ DEFAULTS = {
     'reference_criteria': list(DEFAULT_REFERENCE_CRITERIA),
     'tau': 1.0,
     'n': [1, 3, 5],
+    'mask_p': [0.1],
     'prompt_init': 'a photo of a',
     'resolution': 224,
     'inference_batch_size': 32,
@@ -103,7 +110,17 @@ DEFINITIONS = {
     'entropy': '-sum(p * ln(p)), p=softmax(logits); natural logarithm; independent of tau',
     'energy': '-tau * logsumexp(logits / tau)',
     'delta_energy': 'E1(n) - E0 per view in FP64: E0 = -logsumexp(logits / tau), E1(n) = mean of top-n independently zeroed Ec terms (each summing all K classes)',
-    'selection_criteria': 'Selectable list; high_delta_energy/low_delta_energy expand across each configured n into distinct criteria high_delta_energy_n<k> / low_delta_energy_n<k>',
+    'delta_energy2': (
+        'E2(p) - E0 per view in FP64 via top-p% Hadamard feature masking: '
+        's_j = alpha * (z_I . z_T,j), h_1 = z_T,argmax_j(s_j), z_P = z_I * h_1, '
+        'm_prime keeps top max(1, round(D * p)) coordinates of z_P, '
+        's_prime_j = alpha * ((z_I * m_prime) . z_T,j), E0 = -logsumexp(s / tau), E2(p) = -logsumexp(s_prime / tau)'
+    ),
+    'selection_criteria': (
+        'Selectable list; high_delta_energy/low_delta_energy expand across each configured n into '
+        'high_delta_energy_n<k> / low_delta_energy_n<k>; high_delta_energy2/low_delta_energy2 expand across '
+        'each configured mask_p into high_delta_energy2_p<slug> / low_delta_energy2_p<slug>'
+    ),
     'preference_ranking': 'Rank 1 = most preferred view under each criterion (ascending for low_*, descending for high_*); average ranks for exact ties',
     'views': 'Total set size including canonical original at index 0; random resized crop + horizontal flip for others',
     'sorting': 'Preference order uses stable view-index order for ties in exported permutations',
@@ -118,8 +135,41 @@ DEFINITIONS = {
 }
 
 
-def parse_criterion(name: str) -> tuple[str, int | None]:
-    """Return (base_criterion, explicit_n_or_none) for a base or parameterized criterion name."""
+def validate_mask_p_scalar(p) -> float:
+    """Validate a mask retention ratio p in (0, 1] and normalize to 6 decimal places."""
+    if type(p) is bool or not isinstance(p, (int, float)) or not math.isfinite(p) or not (0.0 < float(p) <= 1.0):
+        raise ValueError('mask_p ratios must be finite numbers in (0, 1]')
+    return round(float(p), 6)
+
+
+def format_mask_p_slug(p: float) -> str:
+    val = validate_mask_p_scalar(p)
+    return f'{val:.6f}'.rstrip('0').rstrip('.').replace('.', 'p')
+
+
+def parse_mask_p_slug(slug: str) -> float:
+    return validate_mask_p_scalar(float(slug.replace('p', '.')))
+
+
+def format_mask_p_percent(p: float) -> str:
+    pct = round(validate_mask_p_scalar(p) * 100.0, 4)
+    return f'{pct:g}%'
+
+
+def normalize_mask_p_values(mask_p) -> list[float]:
+    """Accept either a positive ratio in (0, 1] or a nonempty list/tuple of distinct ratios in (0, 1]."""
+    if isinstance(mask_p, (int, float)) and type(mask_p) is not bool:
+        return [validate_mask_p_scalar(mask_p)]
+    if not isinstance(mask_p, (list, tuple)) or not mask_p:
+        raise ValueError('mask_p must be a ratio in (0, 1] or a nonempty list of distinct ratios in (0, 1]')
+    vals = [validate_mask_p_scalar(x) for x in mask_p]
+    if len(set(vals)) != len(vals):
+        raise ValueError('mask_p must contain distinct ratios in (0, 1]')
+    return vals
+
+
+def parse_criterion(name: str) -> tuple[str, int | float | None]:
+    """Return (base_criterion, explicit_param_or_none) for a base or parameterized criterion name."""
     if type(name) is not str or not name:
         raise ValueError(f'Invalid criterion name: {name!r}')
     if name in SELECTION_CRITERIA:
@@ -128,9 +178,17 @@ def parse_criterion(name: str) -> tuple[str, int | None]:
     if match:
         direction, n_str = match.groups()
         return f'{direction}_delta_energy', int(n_str)
+    match2 = DELTA_ENERGY2_PATTERN.match(name)
+    if match2:
+        direction, p_slug = match2.groups()
+        p_val = parse_mask_p_slug(p_slug)
+        if format_mask_p_slug(p_val) != p_slug:
+            raise ValueError(f'Non-canonical mask_p slug in {name!r}; expected p{format_mask_p_slug(p_val)}')
+        return f'{direction}_delta_energy2', p_val
     raise ValueError(
-        f'Unsupported selection criterion {name!r}; choose from {list(SELECTION_CRITERIA)} '
-        'or parameterized high_delta_energy_n<k> / low_delta_energy_n<k>'
+        f'Unsupported selection criterion {name!r}; choose from {list(SELECTION_CRITERIA)}, '
+        'high_delta_energy_n<k> / low_delta_energy_n<k>, or '
+        'high_delta_energy2_p<slug> / low_delta_energy2_p<slug>'
     )
 
 
@@ -146,23 +204,27 @@ def normalize_n_values(n) -> list[int]:
     return list(n)
 
 
-def resolve_selection_criteria(selection_criteria, n=1) -> list[str]:
-    """Expand high_delta_energy / low_delta_energy across all configured n values into distinct criteria."""
+def resolve_selection_criteria(selection_criteria, n=1, mask_p=0.1) -> list[str]:
+    """Expand delta_energy across n and delta_energy2 across mask_p into distinct criteria."""
     if (not isinstance(selection_criteria, (list, tuple)) or not selection_criteria or
             any(type(c) is not str for c in selection_criteria) or
             len(set(selection_criteria)) != len(selection_criteria)):
         raise ValueError('selection_criteria must be a nonempty list of distinct criterion names')
     n_list = normalize_n_values(n)
+    p_list = normalize_mask_p_values(mask_p)
     resolved = []
     for raw in selection_criteria:
-        base_name, explicit_n = parse_criterion(raw)
-        if base_name in DELTA_ENERGY_BASES and explicit_n is None:
+        base_name, explicit_param = parse_criterion(raw)
+        if base_name in DELTA_ENERGY_BASES and explicit_param is None:
             for k in n_list:
                 resolved.append(f'{base_name}_n{k}')
+        elif base_name in DELTA_ENERGY2_BASES and explicit_param is None:
+            for p_val in p_list:
+                resolved.append(f'{base_name}_p{format_mask_p_slug(p_val)}')
         else:
             resolved.append(raw)
     if len(set(resolved)) != len(resolved):
-        raise ValueError(f'Duplicate criteria after expanding n={n_list}: {resolved}')
+        raise ValueError(f'Duplicate criteria after expanding n={n_list}, mask_p={p_list}: {resolved}')
     if len(resolved) < 2:
         raise ValueError(f'At least 2 distinct selection criteria are required after expansion; got {resolved}')
     return resolved
@@ -172,12 +234,26 @@ def required_n_values(resolved_criteria) -> list[int]:
     """Return distinct n values referenced by any delta-energy criterion in resolved_criteria."""
     vals = []
     for crit in resolved_criteria:
-        base_name, explicit_n = parse_criterion(crit)
+        base_name, explicit_param = parse_criterion(crit)
         if base_name in DELTA_ENERGY_BASES:
-            if explicit_n is None:
+            if explicit_param is None:
                 raise ValueError(f'Unexpanded delta-energy criterion: {crit}')
-            if explicit_n not in vals:
-                vals.append(explicit_n)
+            if int(explicit_param) not in vals:
+                vals.append(int(explicit_param))
+    return vals
+
+
+def required_mask_p_values(resolved_criteria) -> list[float]:
+    """Return distinct mask_p values referenced by any delta-energy2 criterion in resolved_criteria."""
+    vals = []
+    for crit in resolved_criteria:
+        base_name, explicit_param = parse_criterion(crit)
+        if base_name in DELTA_ENERGY2_BASES:
+            if explicit_param is None:
+                raise ValueError(f'Unexpanded delta-energy2 criterion: {crit}')
+            p_val = validate_mask_p_scalar(explicit_param)
+            if p_val not in vals:
+                vals.append(p_val)
     return vals
 
 
@@ -197,6 +273,11 @@ def criterion_label(criterion: str) -> str:
         direction, n_str = match.groups()
         prefix = 'High' if direction == 'high' else 'Low'
         return f'{prefix} ΔEnergy (n={n_str})'
+    match2 = DELTA_ENERGY2_PATTERN.match(criterion)
+    if match2:
+        direction, p_slug = match2.groups()
+        prefix = 'High' if direction == 'high' else 'Low'
+        return f'{prefix} ΔEnergy₂ (p={format_mask_p_percent(parse_mask_p_slug(p_slug))})'
     return criterion.replace('_', ' ').title()
 
 
@@ -228,8 +309,80 @@ def delta_energy_per_view(logits: torch.Tensor, tau: float = 1.0, n: int = 1) ->
     return delta_energy_per_view_multi(logits, tau=tau, n_values=[n])[n]
 
 
+def delta_energy2_per_view_multi(
+    image_features: torch.Tensor,
+    text_features: torch.Tensor,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    tau: float = 1.0,
+    p_values=(0.1,),
+) -> dict[float, torch.Tensor]:
+    """FP64 E2(p) - E0 per view via top-p% Hadamard feature masking for multiple p values in one argsort."""
+    if (image_features.ndim != 2 or text_features.ndim != 2 or
+            image_features.shape[0] < 1 or text_features.shape[0] < 1 or
+            image_features.shape[1] < 1 or image_features.shape[1] != text_features.shape[1] or
+            not torch.isfinite(image_features).all() or not torch.isfinite(text_features).all()):
+        raise ValueError('Expected finite [views >= 1, dim >= 1] image_features and [classes >= 1, dim] text_features')
+    if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError('tau must be finite and positive')
+    alpha = float(logit_scale_exp.detach().item() if torch.is_tensor(logit_scale_exp) else logit_scale_exp)
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError('logit_scale_exp must be finite and positive')
+    ps = normalize_mask_p_values(list(p_values))
+
+    img = image_features.detach().double()
+    txt = text_features.detach().double()
+    dim = img.shape[1]
+
+    # Step 1: Original similarities s_j(x_i) = alpha * (z_I(x_i) . z_T(t_j)) and Top-1 text feature h_1(x_i)
+    s = alpha * (img @ txt.T)
+    top1_idx = torch.argsort(s, dim=-1, descending=True, stable=True)[:, 0]
+    h1 = txt[top1_idx]
+
+    # Step 2: Hadamard product z_P(x_i) = z_I(x_i) * h_1(x_i) and top-p% binary mask m'(x_i)
+    z_p = img * h1
+    sorted_dims = torch.argsort(z_p, dim=-1, descending=True, stable=True)
+
+    # Step 4 (base): Original energy E_0(x_i) = -log sum_j exp(s_j(x_i) / tau)
+    e0 = -(s / tau).logsumexp(dim=-1)
+
+    outputs: dict[float, torch.Tensor] = {}
+    for p_val in ps:
+        keep_dims = max(1, min(dim, int(round(dim * p_val))))
+        mask = torch.zeros_like(img)
+        mask.scatter_(1, sorted_dims[:, :keep_dims], 1.0)
+        # Step 3: Masked similarities s'_j(x_i) = alpha * ((z_I(x_i) * m'(x_i)) . z_T(t_j))
+        s_prime = alpha * ((img * mask) @ txt.T)
+        # Step 4 & 5: Masked energy E_2(x_i) and second energy gap Delta E_2 = E_2(x_i) - E_0(x_i)
+        e2 = -(s_prime / tau).logsumexp(dim=-1)
+        outputs[p_val] = e2 - e0
+    return outputs
+
+
+def delta_energy2_per_view(
+    image_features: torch.Tensor,
+    text_features: torch.Tensor,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    tau: float = 1.0,
+    mask_p: float = 0.1,
+) -> torch.Tensor:
+    """FP64 E2(p) - E0 per view for a single mask_p ratio."""
+    p_norm = validate_mask_p_scalar(mask_p)
+    return delta_energy2_per_view_multi(
+        image_features, text_features, logit_scale_exp=logit_scale_exp, tau=tau, p_values=[p_norm],
+    )[p_norm]
+
+
 @torch.no_grad()
-def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
+def compute_view_rankings(
+    logits,
+    tau=1.0,
+    selection_criteria=None,
+    n=1,
+    mask_p=0.1,
+    image_features=None,
+    text_features=None,
+    logit_scale_exp=1.0,
+):
     """Return per-criterion scores, preference orders/ranks, and all pairwise correlations."""
     if (logits.ndim != 2 or logits.shape[0] < 2 or logits.shape[1] < 2 or
             not torch.isfinite(logits).all()):
@@ -239,16 +392,24 @@ def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
     criteria = resolve_selection_criteria(
         DEFAULT_SELECTION_CRITERIA if selection_criteria is None else selection_criteria,
         n=n,
+        mask_p=mask_p,
     )
     req_ns = required_n_values(criteria)
+    req_ps = required_mask_p_values(criteria)
     if req_ns and max(req_ns) > logits.shape[1]:
         raise ValueError(f'n={max(req_ns)} exceeds class count {logits.shape[1]}')
+    if req_ps:
+        if image_features is None or text_features is None:
+            raise ValueError('delta_energy2 selection criteria require image_features and text_features')
+        if image_features.shape[0] != logits.shape[0] or text_features.shape[0] != logits.shape[1]:
+            raise ValueError('image_features/text_features shapes must match logits [views, classes]')
 
     z = logits.detach().double()
     parsed = {c: parse_criterion(c) for c in criteria}
     raw_entropy = None
     raw_energy = None
     raw_delta = {}
+    raw_delta2 = {}
 
     if any(b in ('low_entropy', 'high_entropy') for b, _ in parsed.values()):
         p = z.softmax(dim=-1)
@@ -267,10 +428,22 @@ def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
             if not torch.isfinite(tensor).all():
                 raise ValueError(f'Non-finite delta_energy for n={k}; check logits and tau')
             raw_delta[k] = tensor.cpu().numpy()
+    if req_ps:
+        de2_tensors = delta_energy2_per_view_multi(
+            image_features,
+            text_features,
+            logit_scale_exp=logit_scale_exp,
+            tau=tau,
+            p_values=req_ps,
+        )
+        for p_val, tensor in de2_tensors.items():
+            if not torch.isfinite(tensor).all():
+                raise ValueError(f'Non-finite delta_energy2 for mask_p={p_val}; check features and tau')
+            raw_delta2[p_val] = tensor.cpu().numpy()
 
     scores, orders, ranks, is_const = {}, {}, {}, {}
     for crit in criteria:
-        base_name, explicit_n = parsed[crit]
+        base_name, explicit_param = parsed[crit]
         if base_name in ('low_entropy', 'high_entropy'):
             raw = raw_entropy
             descending = base_name == 'high_entropy'
@@ -278,8 +451,11 @@ def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
             raw = raw_energy
             descending = base_name == 'high_energy'
         elif base_name in DELTA_ENERGY_BASES:
-            raw = raw_delta[explicit_n]
+            raw = raw_delta[int(explicit_param)]
             descending = base_name == 'high_delta_energy'
+        elif base_name in DELTA_ENERGY2_BASES:
+            raw = raw_delta2[validate_mask_p_scalar(explicit_param)]
+            descending = base_name == 'high_delta_energy2'
         else:
             raise AssertionError(f'Unhandled criterion: {crit}')
         pref = -raw if descending else raw
@@ -311,6 +487,7 @@ def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
         'selection_criteria': criteria,
         'tau': float(tau),
         'n_values': req_ns,
+        'mask_p_values': req_ps,
         'scores': scores,
         'orders': orders,
         'ranks': {c: r.tolist() for c, r in ranks.items()},
@@ -325,6 +502,10 @@ def compute_view_rankings(logits, tau=1.0, selection_criteria=None, n=1):
         result['delta_energy_by_n'] = {str(k): v.tolist() for k, v in raw_delta.items()}
         if len(raw_delta) == 1:
             result['delta_energy'] = next(iter(raw_delta.values())).tolist()
+    if raw_delta2:
+        result['delta_energy2_by_p'] = {format_mask_p_slug(p_val): v.tolist() for p_val, v in raw_delta2.items()}
+        if len(raw_delta2) == 1:
+            result['delta_energy2'] = next(iter(raw_delta2.values())).tolist()
     if 'low_entropy' in orders:
         result['entropy_order'] = orders['low_entropy']
         result['entropy_ranks'] = ranks['low_entropy'].tolist()
@@ -750,6 +931,7 @@ def render_reference_correlations_markdown(
     references,
     tau,
     n_values,
+    mask_p_values=None,
     per_seed_rows,
     avg_rows,
     ref_plot_rel_prefix='../plots/reference_correlations',
@@ -758,6 +940,8 @@ def render_reference_correlations_markdown(
 ):
     """Build standalone Markdown report dedicated to reference criteria (Low Entropy, Low Energy) vs all others."""
     n_desc = f'{n_values}' if n_values else 'unused'
+    p_vals = required_mask_p_values(selection_criteria) if mask_p_values is None else mask_p_values
+    p_desc = f'{p_vals}' if p_vals else 'unused'
     lines = [
         f'# {title}',
         '',
@@ -766,7 +950,7 @@ def render_reference_correlations_markdown(
         f'- **专项基准准则 (`reference_criteria`)**：`{references}`',
         f'- **全部生效筛选准则 (`selection_criteria`)**：`{selection_criteria}`',
         f'- **总结顺序**：`数据集 (dataset)` → `模型 (model)` → `增广样本数 (views)` → `随机种子 (seed)` → `跨随机种子平均 (cross-seed average)`',
-        f'- **数据集 / 模型 / views / seeds**：`{datasets}` / `{models}` / `{views_list}` / `{seeds}`（`tau = {tau:g}`，`n = {n_desc}`）',
+        f'- **数据集 / 模型 / views / seeds**：`{datasets}` / `{models}` / `{views_list}` / `{seeds}`（`tau = {tau:g}`，`n = {n_desc}`，`mask_p = {p_desc}`）',
         '- **统计口径**：跨随机种子表展示各 seed 均值的算术平均 ± 样本标准差（`ddof=1`）；逐 seed 明细展示有效原图均值 ± 总体标准差（`ddof=0`）。',
         '',
     ]
@@ -829,6 +1013,7 @@ def render_summary_markdown(
     selection_criteria,
     tau,
     n_values,
+    mask_p_values=None,
     per_seed_rows,
     avg_rows,
     avg_matrix_rows,
@@ -843,6 +1028,8 @@ def render_summary_markdown(
     pairs = criterion_pairs(selection_criteria)
     compact_wide = len(pairs) <= 3
     n_desc = f'{n_values}' if n_values else 'unused'
+    p_vals = required_mask_p_values(selection_criteria) if mask_p_values is None else mask_p_values
+    p_desc = f'{p_vals}' if p_vals else 'unused'
     lines = [
         f'# {title}',
         '',
@@ -854,7 +1041,10 @@ def render_summary_markdown(
         f'- **模型**：`{models}`',
         f'- **增广样本数 (`views`)**：`{views_list}`',
         f'- **随机种子 (`seeds`)**：`{seeds}`',
-        f'- **参数**：`tau = {tau:g}`，`n = {n_desc}`（多个 `n` 分别展开为独立的 `high_delta_energy_n<k>` / `low_delta_energy_n<k>` 筛选准则）',
+        (
+            f'- **参数**：`tau = {tau:g}`，`n = {n_desc}`，`mask_p = {p_desc}`'
+            '（多个 `n` 展开为独立的 `high/low_delta_energy_n<k>`；多个 `mask_p` 展开为独立的 `high/low_delta_energy2_p<slug>`）'
+        ),
         '- **统计口径**：每张原图内按各筛选准则的偏好顺序（rank 1 = 最优先选中）计算带并列校正的 Kendall $\\tau_b$ 与 Spearman $\\rho$；单 seed 内为有效原图均值与总体标准差（`ddof=0`）；跨随机种子平均为各 seed 均值的算术平均与样本标准差（`ddof=1`，单 seed 为 `n/a`）。',
         '',
     ]
@@ -1082,6 +1272,7 @@ def parse_args(argv=None):
         'selection_criteria': str,
         'reference_criteria': str,
         'n': int,
+        'mask_p': float,
     }
     integers = ('resolution', 'inference_batch_size', 'num_workers', 'print_frequency', 'limit')
     for key in DEFAULTS:
@@ -1099,9 +1290,10 @@ def parse_args(argv=None):
         parser.error('Config must be a mapping containing only supported keys')
     plot_override = cli.pop('plot')
     values = {**DEFAULTS, **config, **{k: v for k, v in cli.items() if v is not None}}
-    # Allow scalar int `n: 3` as well as list `n: [1, 3, 5]` in YAML.
+    # Allow scalar int `n: 3` and scalar float `mask_p: 0.1` as well as lists in YAML.
     try:
         values['n'] = normalize_n_values(values['n'])
+        values['mask_p'] = normalize_mask_p_values(values['mask_p'])
     except ValueError as error:
         parser.error(str(error))
     for key, kind in lists.items():
@@ -1113,7 +1305,11 @@ def parse_args(argv=None):
             parser.error(f'{key} must be a nonempty list of distinct {kind.__name__} values')
     try:
         values['configured_selection_criteria'] = list(values['selection_criteria'])
-        values['selection_criteria'] = resolve_selection_criteria(values['selection_criteria'], n=values['n'])
+        values['selection_criteria'] = resolve_selection_criteria(
+            values['selection_criteria'],
+            n=values['n'],
+            mask_p=values['mask_p'],
+        )
         for ref in values['reference_criteria']:
             parse_criterion(ref)
     except ValueError as error:
@@ -1185,20 +1381,29 @@ def build_tasks(args):
     """Build task list strictly ordered: dataset -> model -> views -> seed."""
     tasks = []
     n_list = normalize_n_values(getattr(args, 'n', DEFAULTS['n']))
+    mask_p_list = normalize_mask_p_values(getattr(args, 'mask_p', DEFAULTS['mask_p']))
     criteria = resolve_selection_criteria(
         getattr(args, 'selection_criteria', DEFAULT_SELECTION_CRITERIA),
         n=n_list,
+        mask_p=mask_p_list,
     )
     for dataset, model, views, seed in product(args.datasets, args.models, args.views, args.seeds):
         root = args.output_root / dataset / shared.slugify(model) / f'views_{views}' / f'seed_{seed}'
         tasks.append(dict(
-            args={**shared.json_ready(vars(args)), 'views': views, 'selection_criteria': criteria, 'n': n_list},
+            args={
+                **shared.json_ready(vars(args)),
+                'views': views,
+                'selection_criteria': criteria,
+                'n': n_list,
+                'mask_p': mask_p_list,
+            },
             dataset=dataset,
             model=model,
             views=views,
             seed=seed,
             tau=args.tau,
             n=n_list,
+            mask_p=mask_p_list,
             selection_criteria=criteria,
             task_root=str(root),
         ))
@@ -1218,11 +1423,14 @@ def seed_worker(_):
 def evaluate_task(spec):
     args = argparse.Namespace(**spec['args'])
     n_list = normalize_n_values(spec.get('n', getattr(args, 'n', DEFAULTS['n'])))
+    mask_p_list = normalize_mask_p_values(spec.get('mask_p', getattr(args, 'mask_p', DEFAULTS['mask_p'])))
     criteria = resolve_selection_criteria(
         spec.get('selection_criteria', getattr(args, 'selection_criteria', DEFAULT_SELECTION_CRITERIA)),
         n=n_list,
+        mask_p=mask_p_list,
     )
     req_ns = required_n_values(criteria)
+    req_ps = required_mask_p_values(criteria)
     root, device = Path(spec['task_root']), torch.device(spec['runtime_device'])
     if device.type == 'cuda':
         torch.cuda.set_device(device)
@@ -1275,12 +1483,24 @@ def evaluate_task(spec):
                 else torch.cat(list(view_list))
             )
             chunks = []
+            img_chunks = [] if req_ps else None
             with torch.inference_mode():
                 for batch in views.split(args.inference_batch_size):
                     image = model.encode_image(batch.to(device, non_blocking=(device.type == 'cuda'))).float()
                     image /= image.norm(dim=-1, keepdim=True)
                     chunks.append((scale * image @ text.T).cpu())
-            measured = compute_view_rankings(torch.cat(chunks), args.tau, selection_criteria=criteria, n=n_list)
+                    if img_chunks is not None:
+                        img_chunks.append(image.cpu())
+            measured = compute_view_rankings(
+                torch.cat(chunks),
+                args.tau,
+                selection_criteria=criteria,
+                n=n_list,
+                mask_p=mask_p_list,
+                image_features=torch.cat(img_chunks) if img_chunks is not None else None,
+                text_features=text.cpu() if img_chunks is not None else None,
+                logit_scale_exp=scale.item(),
+            )
             num_images += 1
             for c, ok in measured['diagonal_valid'].items():
                 if ok:
@@ -1313,6 +1533,7 @@ def evaluate_task(spec):
     result = {
         **identity,
         'n_values': req_ns,
+        'mask_p_values': req_ps,
         'selection_criteria': criteria,
         'samples': num_images,
         'diagonal_valid_counts': diagonal_valid_counts,
@@ -1352,9 +1573,11 @@ def write_summaries(run, specs, rows, seeds, *, args=None, refresh_matrix_plots=
     views_list = list(args.views) if args is not None else list(dict.fromkeys(r['views'] for r in rows))
     if args is not None:
         n_list = normalize_n_values(getattr(args, 'n', DEFAULTS['n']))
+        mask_p_list = normalize_mask_p_values(getattr(args, 'mask_p', DEFAULTS['mask_p']))
         criteria = resolve_selection_criteria(
             getattr(args, 'selection_criteria', DEFAULT_SELECTION_CRITERIA),
             n=n_list,
+            mask_p=mask_p_list,
         )
         requested_refs = getattr(args, 'reference_criteria', DEFAULT_REFERENCE_CRITERIA)
     else:
@@ -1630,6 +1853,7 @@ def refresh_summaries(run_dir, *, reference_criteria=None, reference_config=None
         seeds=list(cfg['seeds']),
         tau=float(cfg['tau']),
         n=normalize_n_values(cfg.get('n', [1])),
+        mask_p=normalize_mask_p_values(cfg.get('mask_p', [0.1])),
         selection_criteria=list(cfg.get('selection_criteria') or ['low_entropy', 'low_energy']),
         reference_criteria=ref_list,
         plot={
@@ -1704,9 +1928,11 @@ def run_tasks(args, specs, *, task_runner=None):
     if len(results) != len(specs):
         raise RuntimeError(f'Only {len(results)}/{len(specs)} tasks completed')
     n_list = normalize_n_values(getattr(args, 'n', DEFAULTS['n']))
+    mask_p_list = normalize_mask_p_values(getattr(args, 'mask_p', DEFAULTS['mask_p']))
     criteria = resolve_selection_criteria(
         getattr(args, 'selection_criteria', DEFAULT_SELECTION_CRITERIA),
         n=n_list,
+        mask_p=mask_p_list,
     )
     completed_rows = sort_rows(completed_rows, args.datasets, args.models, args.views, args.seeds, criteria)
     write_summaries(args.output_root, specs, completed_rows, args.seeds, args=args)

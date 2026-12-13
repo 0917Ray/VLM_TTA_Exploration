@@ -34,6 +34,38 @@ class ToyClassifier(torch.nn.Module):
         return views + self.prompt_learner.ctx
 
 
+class ToyFeatureClassifier(torch.nn.Module):
+    """Feature-capable toy CLIP classifier supporting differentiable encode_text wrt prompt_learner.ctx."""
+
+    def __init__(self):
+        super().__init__()
+        self.prompt_learner = torch.nn.Module()
+        self.prompt_learner.ctx = torch.nn.Parameter(torch.tensor([
+            [0.10, -0.05, 0.08, 0.02, -0.04, 0.06, -0.02, 0.03, 0.01, -0.03],
+            [-0.04, 0.12, -0.03, 0.07, 0.05, -0.06, 0.04, -0.02, 0.08, 0.01],
+            [0.03, -0.02, -0.09, 0.04, 0.11, 0.02, -0.07, 0.06, -0.05, 0.09],
+        ], dtype=torch.float32))
+        self.register_buffer('base_text', torch.tensor([
+            [0.60, 0.30, -0.20, 0.15, 0.25, -0.10, 0.40, -0.30, 0.20, 0.10],
+            [-0.25, 0.55, 0.35, -0.10, 0.20, 0.45, -0.15, 0.30, -0.20, 0.25],
+            [0.10, -0.30, 0.50, 0.40, -0.35, 0.20, 0.25, 0.35, 0.30, -0.20],
+        ], dtype=torch.float32))
+        self.logit_scale = torch.nn.Parameter(torch.tensor(math.log(20.0), dtype=torch.float32), requires_grad=False)
+
+    def encode_images(self, views: torch.Tensor) -> torch.Tensor:
+        feats = views.detach().float()
+        return feats / feats.norm(dim=-1, keepdim=True)
+
+    def encode_text(self) -> torch.Tensor:
+        raw = self.base_text + self.prompt_learner.ctx
+        return raw / raw.norm(dim=-1, keepdim=True)
+
+    def forward(self, views: torch.Tensor) -> torch.Tensor:
+        img = self.encode_images(views)
+        txt = self.encode_text()
+        return self.logit_scale.exp() * img @ txt.t()
+
+
 class LossFunctionTest(unittest.TestCase):
     def test_top_n_is_selected_per_view_and_matches_independent_formula_and_gradients(self):
         logits = torch.tensor([[1., 4., -2., 3., .5], [4., 1., 0., -2., 3.]],
@@ -82,7 +114,24 @@ class LossFunctionTest(unittest.TestCase):
         self.assertGreater(logits.grad.norm().item(), 0.)
         self.assertEqual(experiment.delta_energy_per_view(torch.tensor([[4.]]), n=1).item(), 4.)
 
-    def test_seven_objectives_exact_values_and_gradients_and_removed_objectives_rejected(self):
+    def feature_inputs(self):
+        raw_img = torch.tensor([
+            [0.70, 0.25, -0.15, 0.20, 0.30, -0.10, 0.35, -0.25, 0.15, 0.12],
+            [-0.20, 0.60, 0.30, -0.15, 0.18, 0.42, -0.12, 0.28, -0.22, 0.20],
+        ], dtype=torch.float64)
+        img = raw_img / raw_img.norm(dim=-1, keepdim=True)
+        raw_txt = torch.tensor([
+            [0.65, 0.31, -0.18, 0.12, 0.22, -0.08, 0.38, -0.21, 0.18, 0.14],
+            [-0.22, 0.58, 0.32, -0.12, 0.24, 0.44, -0.14, 0.26, -0.18, 0.22],
+            [0.12, -0.28, 0.48, 0.38, -0.32, 0.18, 0.22, 0.34, 0.28, -0.18],
+        ], dtype=torch.float64)
+        txt_param = raw_txt.clone().detach().requires_grad_(True)
+        txt = txt_param / txt_param.norm(dim=-1, keepdim=True)
+        alpha = 4.0
+        logits = alpha * (img @ txt.t())
+        return img, txt, txt_param, alpha, logits
+
+    def test_twelve_objectives_exact_values_and_gradients_and_removed_objectives_rejected(self):
         removed_losses = (
             'entropy_plus_delta_energy',
             'entropy_plus_exp_delta_energy',
@@ -94,11 +143,16 @@ class LossFunctionTest(unittest.TestCase):
             self.assertNotIn(removed, experiment.LOSS_FUNCTIONS)
             with self.assertRaises(ValueError):
                 experiment.training_objective(self.logits(), removed, 1.)
-        logits = self.logits()
+        for de2_loss in experiment.DELTA_ENERGY2_LOSSES:
+            with self.assertRaises(ValueError):
+                experiment.training_objective(self.logits(), de2_loss, 1.)
+        img, txt, txt_param, alpha, logits = self.feature_inputs()
         tau = 1.4
+        mask_p = 0.2
         entropy = experiment.shared.average_entropy(logits)
         energy = experiment.energy_per_view(logits, tau=tau)
         delta = experiment.delta_energy_per_view(logits, tau=tau, n=2)
+        delta2 = experiment.delta_energy2_per_view(img, txt, logit_scale_exp=alpha, tau=tau, mask_p=mask_p)
         weight = .7
         expected = {
             'entropy': entropy,
@@ -108,35 +162,48 @@ class LossFunctionTest(unittest.TestCase):
             'energy': energy.mean(),
             'entropy_plus_energy': entropy + weight * energy.mean(),
             'entropy_plus_exp_energy': entropy + weight * energy.exp().mean(),
+            'delta_energy2': delta2.mean(),
+            'entropy_plus_delta_energy2': entropy + weight * delta2.mean(),
+            'neg_delta_energy2': -delta2.mean(),
+            'entropy_minus_delta_energy2': entropy - weight * delta2.mean(),
+            'entropy_plus_exp_neg_delta_energy2': entropy + weight * (-delta2).exp().mean(),
         }
         self.assertEqual(list(experiment.LOSS_FUNCTIONS), list(expected))
         for name, reference in expected.items():
             with self.subTest(name=name):
-                loss, terms = experiment.training_objective(logits, name, weight, tau=tau, n=2)
+                loss, terms = experiment.training_objective(
+                    logits, name, weight, tau=tau, n=2,
+                    image_features=img, text_features=txt, logit_scale_exp=alpha, mask_p=mask_p,
+                )
                 torch.testing.assert_close(loss, reference)
-                actual_grad = torch.autograd.grad(loss, logits, retain_graph=True)[0]
-                expected_grad = torch.autograd.grad(reference, logits, retain_graph=True)[0]
+                actual_grad = torch.autograd.grad(loss, txt_param, retain_graph=True)[0]
+                expected_grad = torch.autograd.grad(reference, txt_param, retain_graph=True)[0]
                 torch.testing.assert_close(actual_grad, expected_grad)
                 self.assertGreater(actual_grad.norm().item(), 0.)
                 torch.testing.assert_close(terms['optimizer_entropy'], entropy)
                 torch.testing.assert_close(terms['optimizer_energy'], energy.mean())
                 torch.testing.assert_close(terms['optimizer_delta_energy'], delta.mean())
+                torch.testing.assert_close(terms['optimizer_delta_energy2'], delta2.mean())
         # The exponential reduction is exp per view followed by mean, not exp of mean.
         self.assertNotAlmostEqual((-delta).exp().mean().item(), (-delta).mean().exp().item())
+        self.assertNotAlmostEqual((-delta2).exp().mean().item(), (-delta2).mean().exp().item())
         self.assertNotAlmostEqual(energy.exp().mean().item(), energy.mean().exp().item())
 
     def test_pure_energy_and_delta_gradients_and_zero_lambda_degeneracy(self):
-        logits = self.logits()
+        img, txt, txt_param, alpha, logits = self.feature_inputs()
         entropy = experiment.shared.average_entropy(logits)
         pure_energy = experiment.training_objective(logits, 'energy')[0]
         pure_neg_delta = experiment.training_objective(logits, 'neg_delta_energy')[0]
         plus_e = experiment.training_objective(logits, 'entropy_plus_energy', 1.5)[0]
-        g_e = torch.autograd.grad(pure_energy, logits, retain_graph=True)[0]
-        g_diff = torch.autograd.grad((plus_e - entropy.double()) / 1.5, logits, retain_graph=True)[0]
+        g_e = torch.autograd.grad(pure_energy, txt_param, retain_graph=True)[0]
+        g_diff = torch.autograd.grad((plus_e - entropy.double()) / 1.5, txt_param, retain_graph=True)[0]
         torch.testing.assert_close(g_e, g_diff)
-        self.assertGreater(torch.autograd.grad(pure_neg_delta, logits)[0].norm().item(), 0.)
+        self.assertGreater(torch.autograd.grad(pure_neg_delta, txt_param, retain_graph=True)[0].norm().item(), 0.)
         for name in experiment.WEIGHTED_LOSSES:
-            loss = experiment.training_objective(logits, name, 0.)[0]
+            loss = experiment.training_objective(
+                logits, name, 0.,
+                image_features=img, text_features=txt, logit_scale_exp=alpha, mask_p=0.2,
+            )[0]
             torch.testing.assert_close(loss, entropy.double())
 
     def test_baseline_adamw_step_is_identical_and_every_loss_updates_prompt(self):
@@ -147,11 +214,13 @@ class LossFunctionTest(unittest.TestCase):
         _, selected, entropy_loss, _, _ = experiment.shared.tune_one_step(
             reference, views, .01, 2, 0., device, experiment.shared.make_scaler(device))
         for name in experiment.LOSS_FUNCTIONS:
+            if name in experiment.DELTA_ENERGY2_LOSSES:
+                continue
             model = ToyClassifier()
             spec = dict(selection_criterion='low_entropy', loss_function=name,
                         lambda_weight=.7 if name in experiment.WEIGHTED_LOSSES else None,
                         learning_rate=.01)
-            args = SimpleNamespace(tau=1., n=2, selection_count=2, weight_decay=0.)
+            args = SimpleNamespace(tau=1., n=2, mask_p=[0.2], selection_count=2, weight_decay=0.)
             indices, diagnostics = experiment.adapt(model, views, spec, args, device,
                                                    experiment.shared.make_scaler(device))
             self.assertEqual(indices.tolist(), selected.tolist())
@@ -161,6 +230,36 @@ class LossFunctionTest(unittest.TestCase):
             if name == 'entropy':
                 torch.testing.assert_close(model.prompt_learner.ctx, reference.prompt_learner.ctx, rtol=0., atol=0.)
                 self.assertEqual(diagnostics['optimizer_loss'], entropy_loss)
+
+        # Feature-capable classifier runs all 12 losses (including all 5 Delta Energy 2 losses) and updates ctx.
+        feat_views = torch.tensor([
+            [0.65, 0.25, -0.15, 0.15, 0.30, -0.10, 0.35, -0.25, 0.20, 0.10],
+            [-0.20, 0.55, 0.35, -0.15, 0.20, 0.40, -0.15, 0.30, -0.20, 0.25],
+            [0.15, -0.25, 0.45, 0.35, -0.30, 0.20, 0.25, 0.30, 0.25, -0.15],
+        ], dtype=torch.float32)
+        feat_ref = ToyFeatureClassifier()
+        feat_orig = feat_ref.prompt_learner.ctx.detach().clone()
+        _, feat_sel, feat_ent_loss, _, _ = experiment.shared.tune_one_step(
+            feat_ref, feat_views, .01, 2, 0., device, experiment.shared.make_scaler(device),
+        )
+        for name in experiment.LOSS_FUNCTIONS:
+            f_model = ToyFeatureClassifier()
+            spec = dict(selection_criterion='low_entropy', loss_function=name,
+                        lambda_weight=.7 if name in experiment.WEIGHTED_LOSSES else None,
+                        mask_p=0.2 if name in experiment.DELTA_ENERGY2_LOSSES else None,
+                        learning_rate=.01)
+            args = SimpleNamespace(tau=1., n=2, mask_p=[0.2], selection_count=2, weight_decay=0.)
+            indices, diagnostics = experiment.adapt(
+                f_model, feat_views, spec, args, device, experiment.shared.make_scaler(device),
+            )
+            self.assertEqual(indices.tolist(), feat_sel.tolist())
+            self.assertGreater(diagnostics['prompt_update_l2'], 0.)
+            self.assertFalse(torch.equal(f_model.prompt_learner.ctx, feat_orig))
+            self.assertIn('optimizer_delta_energy2', diagnostics)
+            self.assertTrue(all(math.isfinite(v) for v in diagnostics.values()))
+            if name == 'entropy':
+                torch.testing.assert_close(f_model.prompt_learner.ctx, feat_ref.prompt_learner.ctx, rtol=0., atol=0.)
+                self.assertEqual(diagnostics['optimizer_loss'], feat_ent_loss)
 
     def test_four_selection_criteria_select_distinct_views_and_preserve_autograd(self):
         # Construct four views whose entropy and energy rankings diverge:
@@ -238,6 +337,50 @@ class LossFunctionTest(unittest.TestCase):
             with self.subTest(exp_loss=exp_loss), self.assertRaisesRegex(RuntimeError, 'Non-finite training objective'):
                 experiment.training_objective(torch.tensor([[-1000., -1000.]]), exp_loss, 1.)
 
+    def test_delta_energy2_exact_5step_formula_and_autograd_gradcheck(self):
+        img, _, txt_param, alpha, _ = self.feature_inputs()
+        tau = 1.6
+        mask_p = 0.3  # round(10 * 0.3) = 3 kept dims
+
+        def fn(raw_t):
+            norm_t = raw_t / raw_t.norm(dim=-1, keepdim=True)
+            return experiment.delta_energy2_per_view(
+                img, norm_t, logit_scale_exp=alpha, tau=tau, mask_p=mask_p,
+            )
+
+        actual = fn(txt_param)
+        norm_t = txt_param / txt_param.norm(dim=-1, keepdim=True)
+        expected_list = []
+        for v_idx in range(img.shape[0]):
+            z_i = img[v_idx]
+            s_vec = alpha * (z_i @ norm_t.t())
+            top1_cls = int(torch.argsort(s_vec.detach(), descending=True, stable=True)[0].item())
+            h1 = norm_t.detach()[top1_cls]
+            z_p = z_i.detach() * h1
+            top_dims = torch.argsort(z_p, descending=True, stable=True)[:3]
+            m_prime = torch.zeros_like(z_i)
+            m_prime[top_dims] = 1.0
+            s_prime = alpha * ((z_i * m_prime) @ norm_t.t())
+            e0 = -torch.log(torch.exp(s_vec / tau).sum())
+            e2 = -torch.log(torch.exp(s_prime / tau).sum())
+            expected_list.append(e2 - e0)
+        expected = torch.stack(expected_list)
+        torch.testing.assert_close(actual, expected)
+
+        actual_grad = torch.autograd.grad(actual.sum(), txt_param, retain_graph=True)[0]
+        expected_grad = torch.autograd.grad(expected.sum(), txt_param)[0]
+        torch.testing.assert_close(actual_grad, expected_grad)
+        self.assertTrue(torch.autograd.gradcheck(fn, (txt_param,)))
+
+        # mask_p = 1.0 retains 100% of coordinates -> E2 == E0 -> Delta E2 == 0.
+        zero_gap = experiment.delta_energy2_per_view(img, norm_t, logit_scale_exp=alpha, tau=tau, mask_p=1.0)
+        torch.testing.assert_close(zero_gap, torch.zeros_like(zero_gap), atol=1e-12, rtol=0.0)
+
+        # Invalid mask_p values are rejected.
+        for bad_p in (0.0, -0.2, 1.01, float('nan'), True):
+            with self.subTest(bad_p=bad_p), self.assertRaises(ValueError):
+                experiment.delta_energy2_per_view(img, norm_t, logit_scale_exp=alpha, tau=tau, mask_p=bad_p)
+
 
 class WorkflowTest(unittest.TestCase):
     def make_args(self, root, **overrides):
@@ -292,6 +435,8 @@ class WorkflowTest(unittest.TestCase):
                 'loss_functions: entropy', 'loss_functions: []',
                 'lambdas: []', 'lambdas: [-1]', 'lambdas: [.inf]',
                 'lambdas: [true]', 'lambdas: [1, 1]',
+                'mask_p: 0', 'mask_p: -0.1', 'mask_p: 1.5', 'mask_p: true',
+                'mask_p: []', 'mask_p: [0.1, 0.1]',
             ):
                 path.write_text(f'devices:\n  - cpu\n{snippet}\n')
                 with self.subTest(snippet=snippet), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -306,7 +451,9 @@ class WorkflowTest(unittest.TestCase):
                               selection_fractions=False, selection_counts=True, count_options=[1, 6],
                               lambdas=[.1, 1.])
         tasks = experiment.build_tasks(args)
-        self.assertEqual(len(tasks), 2**5 * 2 * len(experiment.SELECTION_CRITERIA) * (3 + 4 * 2))
+        num_unweighted = len(experiment.LOSS_FUNCTIONS) - len(experiment.WEIGHTED_LOSSES)
+        num_weighted = len(experiment.WEIGHTED_LOSSES)
+        self.assertEqual(len(tasks), 2**5 * 2 * len(experiment.SELECTION_CRITERIA) * (num_unweighted + num_weighted * 2))
         self.assertEqual(len({t['task_root'] for t in tasks}), len(tasks))
         for task in tasks:
             parts = Path(task['task_root']).relative_to(args.output_root).parts
@@ -607,14 +754,14 @@ class AccuracyPlotTest(unittest.TestCase):
                 with self.subTest(changed=changed), self.assertRaises(ValueError):
                     accuracy_plots.make_bundle(source, accuracy_plots.DEFAULT_CONFIG, root / 'bundle')
 
-    def test_eleven_bar_single_criterion_xtick_labels_do_not_overlap(self):
+    def test_single_criterion_xtick_labels_do_not_overlap(self):
         fig, axis = accuracy_plots.plt.subplots(figsize=[12.0, 6.0], dpi=160)
         labels = []
         for loss in experiment.LOSS_FUNCTIONS:
             weights = (1.0, 2.0) if loss in experiment.WEIGHTED_LOSSES else (None,)
             for w in weights:
                 labels.append(accuracy_plots._method_label(loss, w, multiline=True))
-        self.assertEqual(len(labels), 11)
+        self.assertEqual(len(labels), (len(experiment.LOSS_FUNCTIONS) - len(experiment.WEIGHTED_LOSSES)) + 2 * len(experiment.WEIGHTED_LOSSES))
         axis.bar(range(len(labels)), [55.0] * len(labels), width=0.58)
         axis.set_xlim(-0.6, len(labels) - 0.4)
         axis.set_xticks(range(len(labels)), labels)
@@ -874,6 +1021,107 @@ class AccuracyPlotTest(unittest.TestCase):
         # Under high_delta_energy, entropy depends on n via selection, so n=1, 2, 3 stay separate in Section 2.
         self.assertIn('| 1 | count_1 (k=1) | `high_delta_energy` | entropy |', sec2)
         self.assertIn('| 3 | count_1 (k=1) | `high_delta_energy` |', sec2)
+
+    def test_multi_mask_p_locks_selection_and_loss_p_without_duplicating_non_de2_tasks_and_plots_cleanly(self):
+        args = SimpleNamespace(
+            **{
+                **experiment.DEFAULTS,
+                'output_root': Path('/tmp/de2_multi_p_check'),
+                'devices': ['cpu'],
+                'datasets': ['imagenet-a'],
+                'models': ['ViT-B/16'],
+                'seeds': [42],
+                'n': [1, 3],
+                'mask_p': [0.1, 0.2],
+                'learning_rates': [0.003],
+                'selection_criteria': ['low_entropy', 'low_delta_energy2', 'high_delta_energy2'],
+                'loss_functions': ['entropy', 'entropy_plus_delta_energy2', 'neg_delta_energy2'],
+                'lambdas': [1.0],
+            }
+        )
+        specs = experiment.build_tasks(args)
+        # Per n (2 values of n):
+        # - low_entropy + entropy: non-DE2 -> 1 task (mask_p=None)
+        # - low_entropy + entropy_plus_delta_energy2: 2 tasks (p=0.1, 0.2)
+        # - low_entropy + neg_delta_energy2: 2 tasks (p=0.1, 0.2)
+        # - low_delta_energy2 + {3 losses}: 3 * 2 = 6 tasks (locked p=0.1, 0.2)
+        # - high_delta_energy2 + {3 losses}: 3 * 2 = 6 tasks (locked p=0.1, 0.2)
+        # Total per n = 1 + 2 + 2 + 6 + 6 = 17; across n=[1, 3] = 34 unique task roots!
+        self.assertEqual(len(specs), 34)
+        self.assertEqual(len({s['task_root'] for s in specs}), 34)
+
+        # Since none of these criteria/losses depend on top-n zeroing, every task coalesces across n=[1, 3]
+        # strictly within matching mask_p -> 17 GPU execution groups!
+        groups = base.group_specs_for_execution(args, specs, coalesce_key_fn=experiment.n_invariant_coalesce_key)
+        self.assertEqual(len(groups), 17)
+        self.assertTrue(all(len(g) == 2 and {s['n'] for s in g} == {1, 3} for g in groups))
+        self.assertTrue(all(len({s['mask_p'] for s in g}) == 1 for g in groups))
+
+        # Verify strict selection_p == loss_p == mask_p locking and tamper rejection.
+        for s in specs:
+            if s['selection_criterion'] == 'low_entropy' and s['loss_function'] == 'entropy':
+                self.assertIsNone(s['mask_p'])
+                self.assertIsNone(s['selection_p'])
+                self.assertIsNone(s['loss_p'])
+            elif s['selection_criterion'] in experiment.DELTA_ENERGY2_SELECTION_CRITERIA:
+                self.assertIn(s['mask_p'], (0.1, 0.2))
+                self.assertEqual(s['selection_p'], s['mask_p'])
+                if s['loss_function'] in experiment.DELTA_ENERGY2_LOSSES:
+                    self.assertEqual(s['loss_p'], s['mask_p'])
+                    self.assertEqual(s['selection_p'], s['loss_p'])
+        sample_locked = next(
+            s for s in specs
+            if s['selection_criterion'] == 'low_delta_energy2'
+            and s['loss_function'] == 'entropy_plus_delta_energy2'
+            and s['mask_p'] == 0.2
+        )
+        self.assertEqual(experiment.resolve_task_mask_p(sample_locked, SimpleNamespace(**sample_locked['args'])), 0.2)
+        for bad in ({'selection_p': 0.1}, {'loss_p': 0.1}, {'mask_p': 0.1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                experiment.resolve_task_mask_p({**sample_locked, **bad}, SimpleNamespace(**sample_locked['args']))
+
+        # Verify multi-mask_p accuracy summaries + bar charts render side-by-side without collisions.
+        output = base.ROOT / 'smoke_test/outputs/test_13_accuracy'
+        output.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output) as temp:
+            root = Path(temp)
+            results = []
+            for idx, s in enumerate(specs):
+                if s['n'] != 1:
+                    continue
+                results.append(dict(
+                    model=s['model'], dataset=s['dataset'], seed=s['seed'],
+                    learning_rate=s['learning_rate'], tau=1.0, n=1,
+                    selection_key=s['selection_key'], selection_count=s['selection_count'],
+                    selection_criterion=s['selection_criterion'],
+                    loss_function=s['loss_function'], lambda_weight=s['lambda_weight'],
+                    mask_p=s['mask_p'], selection_p=s['selection_p'], loss_p=s['loss_p'],
+                    samples=20, zero_shot_top1=0.45, tpt_top1=0.48 + 0.004 * idx,
+                    rank_correlation_vs_low_entropy={
+                        'reference_criterion': 'low_entropy',
+                        'selection_criterion': s['selection_criterion'],
+                        'views': 64,
+                        'samples': 20,
+                        'valid_samples': 20,
+                        'invalid_samples': 0,
+                        'kendall_tau_mean': 1.0 if s['selection_criterion'] == 'low_entropy' else (0.62 if s['mask_p'] == 0.1 else 0.71),
+                        'kendall_tau_std': 0.05,
+                        'spearman_rho_mean': 1.0 if s['selection_criterion'] == 'low_entropy' else (0.75 if s['mask_p'] == 0.1 else 0.83),
+                        'spearman_rho_std': 0.04,
+                        'std_ddof': 0,
+                    },
+                ))
+            experiment.write_accuracy_summaries(root, results, [42], complete=True, planned_total=len(results))
+            acc_md = artifact_path(root / 'summary/accuracy_results.md').read_text(encoding='utf-8')
+            self.assertIn('p=10%', acc_md)
+            self.assertIn('p=20%', acc_md)
+            style = root / 'style.yaml'
+            style.write_text('output:\n  dpi: 40\n  formats:\n    - png\n', encoding='utf-8')
+            plot_files = accuracy_plots.make_bundle(
+                artifact_path(root / 'summary/average_accuracy_results.json'), style, root / 'plots',
+            )
+            # 5 effective criteria (low_entropy, low_de2_p0p1, low_de2_p0p2, high_de2_p0p1, high_de2_p0p2) + 2 combined = 7 PNGs!
+            self.assertEqual(len(plot_files), 7)
 
 
 

@@ -20,13 +20,14 @@ from output_summaries import export_rows
 experiment = import_module('13_evaluate_tpt_loss_functions')
 plots = experiment.accuracy_plots
 KEYS = (*plots.GROUP_KEYS, 'selection_count', 'loss_function', 'lambda_weight')
+AVG_KEYS = (*KEYS, 'mask_p')
 
 
 def averages(rows, seeds):
     """Aggregate only methods with every requested seed; never fill missing seeds."""
     grouped = defaultdict(list)
     for row in rows:
-        grouped[tuple(row[k] for k in KEYS)].append(row)
+        grouped[tuple(row.get(k) for k in AVG_KEYS)].append(row)
     output = []
     for identity, group in grouped.items():
         actual = [r['seed'] for r in group]
@@ -35,7 +36,9 @@ def averages(rows, seeds):
         if set(actual) != set(seeds):
             continue
         group.sort(key=lambda row: seeds.index(row['seed']))
-        row = dict(zip(KEYS, identity))
+        row = dict(zip(AVG_KEYS, identity))
+        if row['mask_p'] is None and all('mask_p' not in r for r in group):
+            row.pop('mask_p', None)
         row.update(seeds=seeds, seed_count=len(seeds), samples_per_seed=[r['samples'] for r in group])
         for metric in ('zero_shot_top1', 'tpt_top1', 'top1_gain'):
             values = [r[metric] for r in group]
@@ -56,12 +59,19 @@ def field_value(mapping, key):
         return None
     if key == 'selection_criterion':
         return experiment.DEFAULT_SELECTION_CRITERION
+    if key == 'mask_p':
+        return None
     raise KeyError(key)
 
 
 def method(row):
     label = plots.ALL_LOSS_LABELS[row['loss_function']]
-    return label + (f" (λ={row['lambda_weight']:g})" if row['lambda_weight'] is not None else '')
+    parts = []
+    if row['lambda_weight'] is not None:
+        parts.append(f"λ={row['lambda_weight']:g}")
+    if row.get('mask_p') is not None and row['loss_function'] in experiment.DELTA_ENERGY2_LOSSES:
+        parts.append(f"p={experiment.format_mask_p_percent(row['mask_p'])}")
+    return label + (f" ({', '.join(parts)})" if parts else '')
 
 
 def summarize(run, output, config_path=None):
@@ -89,7 +99,9 @@ def summarize(run, output, config_path=None):
             'computed_without_completion' if read_artifact(task / 'task_result.json').is_file() else
             'failed_or_interrupted' if read_artifact(task / 'FAILED.json').is_file() else
             'started_without_completion' if read_artifact(task / 'task_config.json').is_file() else 'not_started')
-        identity = {k: field_value(spec, k) for k in (*KEYS, 'seed')}
+        identity = {k: field_value(spec, k) for k in (*AVG_KEYS, 'seed')}
+        if identity['mask_p'] is None and 'mask_p' not in spec and 'mask_p' not in spec.get('args', {}):
+            identity.pop('mask_p', None)
         statuses.append({**identity, 'status': status, 'task': str(relative)})
         if status != 'completed':
             continue
@@ -110,7 +122,8 @@ def summarize(run, output, config_path=None):
         remember(table)
         measured = [{'selection_key': identity['selection_key'],
                      'selection_count': identity['selection_count'],
-                     'selection_criterion': identity['selection_criterion'], **r}
+                     'selection_criterion': identity['selection_criterion'],
+                     **({'mask_p': identity['mask_p']} if 'mask_p' in identity else {}), **r}
                     for r in json.loads(table.read_text())]
         if len(measured) != 24 * len(spec['args']['metrics']):
             raise ValueError(f'Missing completed measurement rows: {task}')
@@ -197,7 +210,7 @@ def summarize(run, output, config_path=None):
     # Cross-seed measurement aggregates require the complete configured seed set too.
     measured_groups = defaultdict(list)
     for row in metric_rows:
-        measured_groups[tuple(row[k] for k in (*KEYS, 'metric', 'quantity', 'stage', 'group'))].append(row)
+        measured_groups[tuple(row.get(k) for k in (*AVG_KEYS, 'metric', 'quantity', 'stage', 'group'))].append(row)
     full_rows = [row for group in measured_groups.values()
                  if len(group) == len(config['seeds']) and {r['seed'] for r in group} == set(config['seeds'])
                  for row in group]
@@ -207,12 +220,20 @@ def summarize(run, output, config_path=None):
             read_artifact(task / 'results.csv'), read_artifact(run / 'plot_config.yaml'),
             output / 'task_plots' / relative / 'plots', str(relative)))
 
+    def _group_identity(rec):
+        sel_p = (
+            experiment.validate_mask_p_scalar(rec['mask_p'])
+            if rec.get('selection_criterion') in experiment.DELTA_ENERGY2_SELECTION_CRITERIA and rec.get('mask_p') is not None
+            else -1.0
+        )
+        return (*(rec[k] for k in plots.GROUP_KEYS), sel_p, rec['seed'])
+
     planned_groups = defaultdict(list)
     for status in statuses:
-        planned_groups[tuple(status[k] for k in (*plots.GROUP_KEYS, 'seed'))].append(status)
+        planned_groups[_group_identity(status)].append(status)
     comparison_groups = defaultdict(list)
     for row in rows:
-        comparison_groups[tuple(row[k] for k in (*plots.GROUP_KEYS, 'seed'))].append(row)
+        comparison_groups[_group_identity(row)].append(row)
     comparison_rows = []
     lines = ['# 提前终止实验：已完成任务汇总', '',
              f'来源：`{run.name}`；计划 {len(plan)} 个任务，完成 {len(rows)} 个，未完成 {len(plan)-len(rows)} 个。',
@@ -233,13 +254,17 @@ def summarize(run, output, config_path=None):
                      f'{best["tpt_top1"]*100:.4f} | {baseline_text} | {gain_text} |')
     lines += ['', '## 同数据集、同 seed、同视图规模、同筛选凭据、同 n 的方法比较', '']
     for identity, group in sorted(comparison_groups.items()):
-        dataset, model, lr, tau, n, selection_key, selection_criterion, seed = identity
+        dataset, model, lr, tau, n, selection_key, selection_criterion, sel_p, seed = identity
+        crit_disp = (
+            f'{selection_criterion} (p={experiment.format_mask_p_percent(sel_p)})'
+            if sel_p > 0 else selection_criterion
+        )
         baseline = next((r['tpt_top1'] for r in group if r['loss_function'] == 'entropy'), None)
         if len({(r['samples'], r['zero_shot_top1']) for r in group}) != 1:
             raise ValueError('Unpaired sample counts or zero-shot baselines')
         ranked = sorted(group, key=lambda row: -row['tpt_top1'])
         missing = [s for s in planned_groups[identity] if s['status'] != 'completed']
-        lines += [f'### {dataset} / seed {seed} / {selection_key} / selection={selection_criterion} / n={n} / {model} / LR={lr:g} / τ={tau:g}', '',
+        lines += [f'### {dataset} / seed {seed} / {selection_key} / selection={crit_disp} / n={n} / {model} / LR={lr:g} / τ={tau:g}', '',
                   f'已完成 {len(group)}/{len(planned_groups[identity])}；每任务 {group[0]["samples"]:,} 张图；'
                   f'zero-shot = {group[0]["zero_shot_top1"]*100:.4f}%。', '',
                   '| 排名 | Loss | 最终准确率 (%) | 相对 zero-shot (pp) | 相对 entropy (pp) |',
@@ -265,8 +290,12 @@ def summarize(run, output, config_path=None):
                      + ('n/a' if sd is None else f'{sd*100:.4f}') + f' | {row["seeds"]} |')
     lines += ['', '## 完成范围', '', '| 数据集 | 视图规模 | 筛选凭据 | seed | n | 完成/计划 |', '| --- | --- | --- | ---: | ---: | ---: |']
     for identity, group in sorted(planned_groups.items()):
-        dataset, model, lr, tau, n, selection_key, selection_criterion, seed = identity
-        lines.append(f'| {dataset} ({model}, LR={lr:g}, τ={tau:g}) | {selection_key} | {selection_criterion} | {seed} | {n} | '
+        dataset, model, lr, tau, n, selection_key, selection_criterion, sel_p, seed = identity
+        crit_disp = (
+            f'{selection_criterion} (p={experiment.format_mask_p_percent(sel_p)})'
+            if sel_p > 0 else selection_criterion
+        )
+        lines.append(f'| {dataset} ({model}, LR={lr:g}, τ={tau:g}) | {selection_key} | {crit_disp} | {seed} | {n} | '
                      f'{sum(s["status"]=="completed" for s in group)}/{len(group)} |')
     lines += ['', '## 文件索引', '',
               '- `metrics/accuracy_comparison.*`：各 seed 方法排名、相对 entropy / zero-shot 的差值。',

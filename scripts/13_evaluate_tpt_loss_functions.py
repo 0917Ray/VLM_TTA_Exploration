@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare seven differentiable entropy, Energy, and Delta Energy objectives for episodic TPT."""
+"""Compare twelve differentiable entropy, Energy, Delta Energy, and masked Delta Energy 2 objectives across view selection criteria for episodic TPT."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,8 @@ SELECTION_CRITERIA = {
     'low_entropy': 'lowest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
     'low_energy': 'lowest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
     'high_delta_energy': 'highest per-view marginal energy gap Delta E_v = E_{1,v} - E_{0,v} (top-n independently zeroed Ec mean minus E0)',
+    'low_delta_energy2': 'lowest per-view feature-masking energy gap Delta E_{2,v}(p) = E_{2,v}(p) - E_{0,v} (top-p% Hadamard feature mask)',
+    'high_delta_energy2': 'highest per-view feature-masking energy gap Delta E_{2,v}(p) = E_{2,v}(p) - E_{0,v} (top-p% Hadamard feature mask)',
     'high_entropy': 'highest per-view prediction entropy H_v = -sum_i p_{v,i} log p_{v,i}, p_v = softmax(s^(v))',
     'high_energy': 'highest per-view free energy E_v = -tau * logsumexp(s^(v) / tau)',
 }
@@ -52,39 +54,94 @@ LOSS_FUNCTIONS = {
     'energy': 'mean_v(E_v)',
     'entropy_plus_energy': 'H + lambda * mean_v(E_v)',
     'entropy_plus_exp_energy': 'H + lambda * mean_v(exp(E_v))',
+    'delta_energy2': 'mean_v(Delta E_{2,v})',
+    'entropy_plus_delta_energy2': 'H + lambda * mean_v(Delta E_{2,v})',
+    'neg_delta_energy2': '-mean_v(Delta E_{2,v})',
+    'entropy_minus_delta_energy2': 'H - lambda * mean_v(Delta E_{2,v})',
+    'entropy_plus_exp_neg_delta_energy2': 'H + lambda * mean_v(exp(-Delta E_{2,v}))',
 }
 WEIGHTED_LOSSES = (
     'entropy_minus_delta_energy',
     'entropy_plus_exp_neg_delta_energy',
     'entropy_plus_energy',
     'entropy_plus_exp_energy',
+    'entropy_plus_delta_energy2',
+    'entropy_minus_delta_energy2',
+    'entropy_plus_exp_neg_delta_energy2',
 )
 DELTA_ENERGY_LOSSES = (
     'entropy_minus_delta_energy',
     'entropy_plus_exp_neg_delta_energy',
     'neg_delta_energy',
 )
+DELTA_ENERGY2_LOSSES = (
+    'delta_energy2',
+    'entropy_plus_delta_energy2',
+    'neg_delta_energy2',
+    'entropy_minus_delta_energy2',
+    'entropy_plus_exp_neg_delta_energy2',
+)
 N_DEPENDENT_SELECTION_CRITERIA = (
     'high_delta_energy',
 )
-IDENTITY_FIELDS = ('selection_key', 'selection_count', 'selection_criterion', 'loss_function', 'lambda_weight')
+DELTA_ENERGY2_SELECTION_CRITERIA = (
+    'low_delta_energy2',
+    'high_delta_energy2',
+)
+IDENTITY_FIELDS = ('selection_key', 'selection_count', 'selection_criterion', 'loss_function', 'lambda_weight', 'mask_p')
 DEFAULTS = {**base.DEFAULTS, 'output_root': 'runs/13_tpt_loss_functions',
             'selection_fractions': True, 'fraction_options': None,
             'selection_counts': False, 'count_options': None, 'selection_count': None,
             'selection_criteria': list(SELECTION_CRITERIA),
-            'loss_functions': list(LOSS_FUNCTIONS), 'lambdas': [1.0],
+            'loss_functions': list(LOSS_FUNCTIONS), 'lambdas': [1.0], 'mask_p': [0.1],
             'plot': {'enabled': True, 'config': 'configs/visualization/13_tpt_loss_functions.yaml'}}
 LOSS_PROTOCOL = {
     'entropy': 'existing TPT average_entropy: entropy of mean probabilities over selected views',
     'energy': 'free energy E_v = -tau * logsumexp(s^(v) / tau) per selected view, then arithmetic mean over views; only E-decreasing objectives retained',
     'delta_energy': 'E1 - E0 per selected view, then arithmetic mean over views; only Delta E-increasing objectives retained',
-    'exponential': 'exponentiate each selected-view -Delta E_v or E_v before averaging; no clipping',
-    'selection': 'per-view entropy, free energy, or top-n marginal delta energy ranked in FP64 with stable view-index tie-breaking; supports fraction_options or count_options',
+    'delta_energy2': (
+        'E2(p) - E0 per selected view via top-p% Hadamard feature masking: '
+        's_j = alpha * (z_I . z_T,j), h_1 = z_T,argmax_j(s_j), z_P = z_I * h_1, '
+        'm_prime keeps top max(1, round(D * p)) coordinates of z_P, '
+        's_prime_j = alpha * ((z_I * m_prime) . z_T,j), E0 = -logsumexp(s / tau), E2(p) = -logsumexp(s_prime / tau); '
+        'supports both decreasing (+Delta E2) and increasing (-Delta E2) objectives'
+    ),
+    'exponential': 'exponentiate each selected-view -Delta E_v, -Delta E_{2,v}, or E_v before averaging; no clipping',
+    'selection': 'per-view entropy, free energy, top-n marginal delta energy, or top-p% masked delta energy 2 ranked in FP64 with stable view-index tie-breaking; supports fraction_options or count_options',
     'ranking_comparison': 'when >=2 selection_criteria are configured, compare all views selection preference ranks against low_entropy via Kendall tau-b and Spearman rho (average ranks for ties)',
-    'gradients': 'differentiate E_v, E0, and E1 in FP64; only top-n ranks independently zeroed for E1; each Ec sums all K classes',
-    'lambda': 'nonnegative; only four combined objectives sweep lambdas; three pure objectives use null',
+    'gradients': 'differentiate E_v, E0, E1, and E2(p) in FP64; discrete top-1 class and binary mask m_prime detached for E2(p) while preserving autograd through z_T(theta)',
+    'lambda': 'nonnegative; combined objectives sweep lambdas; pure objectives use null',
     'evaluation': 'original center-crop before and after one episodic AdamW step',
 }
+
+
+def validate_mask_p_scalar(p) -> float:
+    """Validate a mask retention ratio p in (0, 1] and normalize to 6 decimal places."""
+    if type(p) is bool or not isinstance(p, (int, float)) or not math.isfinite(p) or not (0.0 < float(p) <= 1.0):
+        raise ValueError('mask_p must contain finite numbers in (0, 1]')
+    return round(float(p), 6)
+
+
+def normalize_mask_p_values(mask_p) -> list[float]:
+    """Accept either a scalar ratio in (0, 1] or a nonempty list/tuple of distinct ratios in (0, 1]."""
+    if isinstance(mask_p, (int, float)) and type(mask_p) is not bool:
+        return [validate_mask_p_scalar(mask_p)]
+    if not isinstance(mask_p, (list, tuple)) or not mask_p:
+        raise ValueError('mask_p must be a ratio in (0, 1] or a nonempty list of distinct ratios in (0, 1]')
+    vals = [validate_mask_p_scalar(x) for x in mask_p]
+    if len(set(vals)) != len(vals):
+        raise ValueError('mask_p must not contain duplicates')
+    return vals
+
+
+def format_mask_p_slug(p: float) -> str:
+    val = validate_mask_p_scalar(p)
+    return f'{val:.6f}'.rstrip('0').rstrip('.').replace('.', 'p')
+
+
+def format_mask_p_percent(p: float) -> str:
+    pct = round(validate_mask_p_scalar(p) * 100.0, 4)
+    return f'{pct:g}%'
 
 
 def resolve_selection_settings(args):
@@ -103,7 +160,7 @@ def resolve_selection_settings(args):
 def parse_args(argv=None):
     list_types = {'datasets': str, 'models': str, 'devices': str, 'seeds': int,
                   'learning_rates': float, 'n': int, 'metrics': str,
-                  'selection_criteria': str, 'loss_functions': str, 'lambdas': float}
+                  'selection_criteria': str, 'loss_functions': str, 'lambdas': float, 'mask_p': float}
     selection_keys = {'selection_fraction', 'selection_fractions', 'fraction_options',
                       'selection_count', 'selection_counts', 'count_options'}
     parser = argparse.ArgumentParser(description=__doc__)
@@ -155,6 +212,10 @@ def parse_args(argv=None):
                       count_options=cli_counts if cli_counts is not None else [cli_count])
     if type(values['n']) is int:
         values['n'] = [values['n']]
+    try:
+        values['mask_p'] = normalize_mask_p_values(values['mask_p'])
+    except ValueError as error:
+        parser.error(str(error))
     for key in list_types:
         items = values[key]
         if not isinstance(items, list) or not items or any(isinstance(x, (dict, list)) for x in items) or len(set(items)) != len(items):
@@ -271,8 +332,17 @@ def parse_args(argv=None):
     return argparse.Namespace(**values), source
 
 
-def view_selection_scores(logits: torch.Tensor, criterion: str = DEFAULT_SELECTION_CRITERION,
-                          tau: float = 1., n: int = 1) -> tuple[torch.Tensor, bool]:
+def view_selection_scores(
+    logits: torch.Tensor,
+    criterion: str = DEFAULT_SELECTION_CRITERION,
+    tau: float = 1.,
+    n: int = 1,
+    *,
+    image_features: torch.Tensor | None = None,
+    text_features: torch.Tensor | None = None,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    mask_p: float = 0.1,
+) -> tuple[torch.Tensor, bool]:
     """Compute detached FP64 per-view selection scores and whether higher scores are preferred."""
     if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
         raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
@@ -293,32 +363,91 @@ def view_selection_scores(logits: torch.Tensor, criterion: str = DEFAULT_SELECTI
     elif criterion == 'high_delta_energy':
         scores = delta_energy_per_view(z, tau=tau, n=n)
         descending = True
+    elif criterion in DELTA_ENERGY2_SELECTION_CRITERIA:
+        if image_features is None or text_features is None:
+            raise ValueError(f'{criterion} requires image_features and text_features')
+        if image_features.shape[0] != logits.shape[0] or text_features.shape[0] != logits.shape[1]:
+            raise ValueError('image_features/text_features shapes must match logits [views, classes]')
+        scores = delta_energy2_per_view(
+            image_features.detach(),
+            text_features.detach(),
+            logit_scale_exp=logit_scale_exp,
+            tau=tau,
+            mask_p=mask_p,
+        )
+        descending = criterion == 'high_delta_energy2'
     else:
         raise AssertionError(f'Unhandled selection criterion: {criterion}')
     if not torch.isfinite(scores).all():
-        raise RuntimeError('Non-finite view selection scores; check logits, tau and n')
+        raise RuntimeError('Non-finite view selection scores; check logits, tau, n, and mask_p')
     return scores, descending
 
 
-def select_views(logits: torch.Tensor, selection_count: int,
-                 criterion: str = DEFAULT_SELECTION_CRITERION, tau: float = 1., n: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select views by FP64 per-view entropy, energy, or top-n Delta Energy while preserving logit autograd."""
+def select_views(
+    logits: torch.Tensor,
+    selection_count: int,
+    criterion: str = DEFAULT_SELECTION_CRITERION,
+    tau: float = 1.,
+    n: int = 1,
+    *,
+    image_features: torch.Tensor | None = None,
+    text_features: torch.Tensor | None = None,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    mask_p: float = 0.1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select views by FP64 per-view entropy, energy, top-n Delta Energy, or top-p% Delta Energy 2 while preserving logit autograd."""
     if logits.ndim != 2 or not logits.shape[0] or not logits.shape[1] or not torch.isfinite(logits).all():
         raise ValueError('Expected a finite, nonempty [views, classes] logit tensor')
     if type(selection_count) is not int or not 1 <= selection_count <= logits.shape[0]:
         raise ValueError(f'selection_count must be an integer between 1 and {logits.shape[0]}')
-    scores, descending = view_selection_scores(logits, criterion=criterion, tau=tau, n=n)
+    scores, descending = view_selection_scores(
+        logits,
+        criterion=criterion,
+        tau=tau,
+        n=n,
+        image_features=image_features,
+        text_features=text_features,
+        logit_scale_exp=logit_scale_exp,
+        mask_p=mask_p,
+    )
     indices = torch.argsort(scores, dim=0, descending=descending, stable=True)[:selection_count]
     return logits[indices], indices
 
 
 @torch.no_grad()
-def compute_selection_rank_agreement(logits: torch.Tensor, criterion: str,
-                                     tau: float = 1., n: int = 1,
-                                     reference: str = DEFAULT_SELECTION_CRITERION) -> dict:
+def compute_selection_rank_agreement(
+    logits: torch.Tensor,
+    criterion: str,
+    tau: float = 1.,
+    n: int = 1,
+    reference: str = DEFAULT_SELECTION_CRITERION,
+    *,
+    image_features: torch.Tensor | None = None,
+    text_features: torch.Tensor | None = None,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    mask_p: float = 0.1,
+) -> dict:
     """Compare full-view selection preference ordering of `criterion` against `reference` (`low_entropy`)."""
-    ref_scores, ref_desc = view_selection_scores(logits, criterion=reference, tau=tau, n=n)
-    crit_scores, crit_desc = view_selection_scores(logits, criterion=criterion, tau=tau, n=n)
+    ref_scores, ref_desc = view_selection_scores(
+        logits,
+        criterion=reference,
+        tau=tau,
+        n=n,
+        image_features=image_features,
+        text_features=text_features,
+        logit_scale_exp=logit_scale_exp,
+        mask_p=mask_p,
+    )
+    crit_scores, crit_desc = view_selection_scores(
+        logits,
+        criterion=criterion,
+        tau=tau,
+        n=n,
+        image_features=image_features,
+        text_features=text_features,
+        logit_scale_exp=logit_scale_exp,
+        mask_p=mask_p,
+    )
     num_views = int(logits.shape[0])
     if num_views < 2:
         return {
@@ -386,17 +515,101 @@ def delta_energy_per_view(logits: torch.Tensor, tau: float = 1., n: int = 1) -> 
     return torch.stack(ec, dim=-1).mean(dim=-1) - e0
 
 
-def training_objective(logits, loss_function, lambda_weight=None, tau=1., n=1):
+def delta_energy2_per_view(
+    image_features: torch.Tensor,
+    text_features: torch.Tensor,
+    logit_scale_exp: float | torch.Tensor = 1.0,
+    tau: float = 1.0,
+    mask_p: float = 0.1,
+) -> torch.Tensor:
+    """FP64 E2(p) - E0 per view via top-p% Hadamard feature masking.
+
+    Discrete Top-1 text class index and binary mask m'(x_i) are detached, while
+    autograd flows cleanly through text_features z_T(theta) in both E0 and E2.
+    """
+    if (image_features is None or text_features is None or
+            image_features.ndim != 2 or text_features.ndim != 2 or
+            not image_features.shape[0] or not text_features.shape[0] or
+            not image_features.shape[1] or image_features.shape[1] != text_features.shape[1] or
+            not torch.isfinite(image_features).all() or not torch.isfinite(text_features).all()):
+        raise ValueError('Expected finite nonempty [views, dim] image_features and [classes, dim] text_features')
+    if type(tau) not in (int, float) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError('tau must be finite and positive')
+    p_val = validate_mask_p_scalar(mask_p)
+    if torch.is_tensor(logit_scale_exp):
+        if logit_scale_exp.numel() != 1:
+            raise ValueError('logit_scale_exp tensor must be scalar')
+        alpha_val = float(logit_scale_exp.detach().item())
+        alpha = logit_scale_exp.double()
+    else:
+        if type(logit_scale_exp) is bool or not isinstance(logit_scale_exp, (int, float)):
+            raise ValueError('logit_scale_exp must be a finite positive number')
+        alpha_val = float(logit_scale_exp)
+        alpha = alpha_val
+    if not math.isfinite(alpha_val) or alpha_val <= 0:
+        raise ValueError('logit_scale_exp must be finite and positive')
+
+    z_i = image_features.double()
+    z_t = text_features.double()
+    dim = z_i.shape[1]
+    keep_dims = max(1, min(dim, int(round(dim * p_val))))
+
+    # Step 1: Original similarities s_j(x_i) = alpha * (z_I(x_i) . z_T(t_j)) and Top-1 text feature h_1(x_i)
+    s = alpha * (z_i @ z_t.t())
+    with torch.no_grad():
+        top1_idx = torch.argsort(s.detach(), dim=-1, descending=True, stable=True)[:, 0]
+        h1_detached = z_t.detach()[top1_idx]
+        # Step 2: Hadamard product z_P(x_i) = z_I(x_i) * h_1(x_i) and top-p% binary mask m'(x_i)
+        z_p = z_i.detach() * h1_detached
+        top_dim_idx = torch.argsort(z_p, dim=-1, descending=True, stable=True)[:, :keep_dims]
+        mask = torch.zeros_like(z_i)
+        mask.scatter_(1, top_dim_idx, 1.0)
+
+    # Step 3: Masked similarities s'_j(x_i) = alpha * ((z_I(x_i) * m'(x_i)) . z_T(t_j))
+    s_prime = alpha * ((z_i * mask) @ z_t.t())
+
+    # Step 4 & 5: E_0(x_i), E_2(x_i), and Delta E_2(x_i) = E_2(x_i) - E_0(x_i)
+    e0 = -(s / tau).logsumexp(dim=-1)
+    e2 = -(s_prime / tau).logsumexp(dim=-1)
+    return e2 - e0
+
+
+def training_objective(
+    logits,
+    loss_function,
+    lambda_weight=None,
+    tau=1.,
+    n=1,
+    *,
+    image_features=None,
+    text_features=None,
+    logit_scale_exp=1.0,
+    mask_p=0.1,
+):
     if loss_function not in LOSS_FUNCTIONS:
         raise ValueError(f'Unknown loss function: {loss_function}')
     if loss_function in WEIGHTED_LOSSES and (type(lambda_weight) not in (int, float) or
             not math.isfinite(lambda_weight) or lambda_weight < 0):
         raise ValueError('Combined objectives require a finite nonnegative lambda_weight')
+    if loss_function in DELTA_ENERGY2_LOSSES and (image_features is None or text_features is None):
+        raise ValueError(f'{loss_function} requires image_features and text_features')
     entropy = shared.average_entropy(logits)
     energy = energy_per_view(logits, tau)
     mean_energy = energy.mean()
     delta = delta_energy_per_view(logits, tau, n)
     mean_delta = delta.mean()
+    delta2 = None
+    mean_delta2 = None
+    if image_features is not None and text_features is not None:
+        p_eff = 0.1 if mask_p is None else mask_p
+        delta2 = delta_energy2_per_view(
+            image_features,
+            text_features,
+            logit_scale_exp=logit_scale_exp,
+            tau=tau,
+            mask_p=p_eff,
+        )
+        mean_delta2 = delta2.mean()
     if loss_function == 'entropy':
         term = mean_energy.new_zeros(())
         contribution = term.new_zeros(())
@@ -425,13 +638,44 @@ def training_objective(logits, loss_function, lambda_weight=None, tau=1., n=1):
         term = energy.exp().mean()
         contribution = lambda_weight * term
         loss = entropy + contribution
+    elif loss_function == 'delta_energy2':
+        term = mean_delta2
+        contribution = term
+        loss = contribution
+    elif loss_function == 'entropy_plus_delta_energy2':
+        term = mean_delta2
+        contribution = lambda_weight * term
+        loss = entropy + contribution
+    elif loss_function == 'neg_delta_energy2':
+        term = mean_delta2
+        contribution = -term
+        loss = contribution
+    elif loss_function == 'entropy_minus_delta_energy2':
+        term = mean_delta2
+        contribution = -lambda_weight * term
+        loss = entropy + contribution
+    elif loss_function == 'entropy_plus_exp_neg_delta_energy2':
+        term = (-delta2).exp().mean()
+        contribution = lambda_weight * term
+        loss = entropy + contribution
     else:
         raise AssertionError(f'Unhandled loss function: {loss_function}')
-    if not torch.isfinite(torch.stack([entropy.double(), mean_energy, mean_delta, term, contribution, loss.double()])).all():
-        raise RuntimeError('Non-finite training objective/components; check logits, tau and lambda (exp is not clipped)')
-    return loss, {'optimizer_entropy': entropy, 'optimizer_energy': mean_energy,
-                  'optimizer_delta_energy': mean_delta, 'optimizer_energy_term': term,
-                  'optimizer_weighted_energy_term': contribution, 'optimizer_loss': loss}
+    checks = [entropy.double(), mean_energy, mean_delta, term, contribution, loss.double()]
+    if mean_delta2 is not None:
+        checks.append(mean_delta2)
+    if not torch.isfinite(torch.stack(checks)).all():
+        raise RuntimeError('Non-finite training objective/components; check logits, tau, mask_p and lambda (exp is not clipped)')
+    terms = {
+        'optimizer_entropy': entropy,
+        'optimizer_energy': mean_energy,
+        'optimizer_delta_energy': mean_delta,
+        'optimizer_energy_term': term,
+        'optimizer_weighted_energy_term': contribution,
+        'optimizer_loss': loss,
+    }
+    if mean_delta2 is not None:
+        terms['optimizer_delta_energy2'] = mean_delta2
+    return loss, terms
 
 
 def is_n_invariant_task(spec: dict) -> bool:
@@ -458,6 +702,7 @@ def n_invariant_coalesce_key(spec: dict) -> tuple | None:
         spec.get('selection_criterion') or DEFAULT_SELECTION_CRITERION,
         spec['loss_function'],
         spec.get('lambda_weight'),
+        spec.get('mask_p'),
     )
 
 
@@ -485,12 +730,49 @@ def resolve_task_n(spec: dict, args) -> int:
     return raw_n
 
 
+def resolve_task_mask_p(spec: dict, args) -> float:
+    """Resolve and verify a single shared mask_p parameter across view selection and Delta Energy 2 losses."""
+    criterion = spec.get('selection_criterion', DEFAULT_SELECTION_CRITERION)
+    loss_name = spec.get('loss_function')
+    uses_de2_sel = criterion in DELTA_ENERGY2_SELECTION_CRITERIA
+    uses_de2_loss = loss_name in DELTA_ENERGY2_LOSSES
+    spec_p = spec.get('mask_p')
+    args_p = getattr(args, 'mask_p', None)
+    if isinstance(args_p, (list, tuple)):
+        default_p = args_p[0] if len(args_p) == 1 else 0.1
+    elif args_p is not None:
+        default_p = args_p
+    else:
+        default_p = 0.1
+    if spec_p is not None and args_p is not None and not isinstance(args_p, (list, tuple)):
+        if validate_mask_p_scalar(spec_p) != validate_mask_p_scalar(args_p):
+            raise ValueError(f'Task spec mask_p ({spec_p}) disagrees with args.mask_p ({args_p})')
+    raw_p = validate_mask_p_scalar(spec_p if spec_p is not None else default_p)
+    if spec.get('selection_p') is not None and validate_mask_p_scalar(spec['selection_p']) != raw_p:
+        raise ValueError(f"delta_energy2 selection_p ({spec['selection_p']}) disagrees with task mask_p ({raw_p})")
+    if spec.get('loss_p') is not None and validate_mask_p_scalar(spec['loss_p']) != raw_p:
+        raise ValueError(f"Delta Energy 2 loss_p ({spec['loss_p']}) disagrees with task mask_p ({raw_p})")
+    if (uses_de2_sel and uses_de2_loss
+            and spec.get('selection_p') is not None and spec.get('loss_p') is not None
+            and validate_mask_p_scalar(spec['selection_p']) != validate_mask_p_scalar(spec['loss_p'])):
+        raise ValueError(
+            f"delta_energy2 selection_p ({spec['selection_p']}) must equal Delta Energy 2 loss_p ({spec['loss_p']})"
+        )
+    return raw_p
+
+
 def adapt(model, views, spec, args, device, scaler):
     criterion = spec.get('selection_criterion', DEFAULT_SELECTION_CRITERION)
     task_n = resolve_task_n(spec, args)
+    task_p = resolve_task_mask_p(spec, args)
     sibling_specs = spec.get('sibling_specs') or []
     if sibling_specs and not is_n_invariant_task(spec):
         raise RuntimeError(f'Cannot coalesce n-dependent task across multiple n: {criterion} / {spec.get("loss_function")}')
+    has_feature_api = (
+        hasattr(model, 'encode_images')
+        and hasattr(model, 'encode_text')
+        and hasattr(model, 'logit_scale')
+    )
     theta0 = model.prompt_learner.ctx.detach().clone()
     optimizer = torch.optim.AdamW(
         [model.prompt_learner.ctx], lr=spec['learning_rate'], weight_decay=args.weight_decay
@@ -500,10 +782,44 @@ def adapt(model, views, spec, args, device, scaler):
         with torch.no_grad():
             model.prompt_learner.ctx.copy_(theta0)
         with shared.autocast_context(device):
-            initial_logits = model(views)
-            selected_logits, selected = select_views(initial_logits, args.selection_count, criterion, args.tau, task_n)
-            loss, terms = training_objective(selected_logits, spec['loss_function'], spec['lambda_weight'],
-                                             args.tau, task_n)
+            if has_feature_api:
+                image_features = model.encode_images(views)
+                text_features = model.encode_text()
+                img_for_logits = (
+                    image_features.to(text_features.dtype)
+                    if (not torch.is_autocast_enabled() and image_features.dtype != text_features.dtype)
+                    else image_features
+                )
+                logit_scale_exp = model.logit_scale.exp()
+                initial_logits = logit_scale_exp * img_for_logits @ text_features.t()
+            else:
+                image_features = None
+                text_features = None
+                logit_scale_exp = 1.0
+                initial_logits = model(views)
+            selected_logits, selected = select_views(
+                initial_logits,
+                args.selection_count,
+                criterion,
+                args.tau,
+                task_n,
+                image_features=image_features,
+                text_features=text_features,
+                logit_scale_exp=logit_scale_exp,
+                mask_p=task_p,
+            )
+            selected_img_features = image_features[selected] if image_features is not None else None
+            loss, terms = training_objective(
+                selected_logits,
+                spec['loss_function'],
+                spec['lambda_weight'],
+                args.tau,
+                task_n,
+                image_features=selected_img_features,
+                text_features=text_features,
+                logit_scale_exp=logit_scale_exp,
+                mask_p=task_p,
+            )
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite objective during one-step TPT')
         optimizer.zero_grad(set_to_none=True)
@@ -519,10 +835,27 @@ def adapt(model, views, spec, args, device, scaler):
                 prompt_update_l2=(model.prompt_learner.ctx.detach() - theta0).double().norm().item(),
             )
             configured_criteria = getattr(args, 'selection_criteria', None)
-            multi_criteria = isinstance(configured_criteria, (list, tuple)) and len(configured_criteria) > 1
+            configured_ps = getattr(args, 'mask_p', None)
+            multi_criteria = (
+                (isinstance(configured_criteria, (list, tuple)) and len(configured_criteria) > 1)
+                or (
+                    criterion in DELTA_ENERGY2_SELECTION_CRITERIA
+                    and isinstance(configured_ps, (list, tuple))
+                    and len(configured_ps) > 1
+                )
+            )
             if multi_criteria:
                 diagnostics.update(
-                    compute_selection_rank_agreement(initial_logits, criterion, tau=args.tau, n=task_n)
+                    compute_selection_rank_agreement(
+                        initial_logits,
+                        criterion,
+                        tau=args.tau,
+                        n=task_n,
+                        image_features=image_features,
+                        text_features=text_features,
+                        logit_scale_exp=logit_scale_exp,
+                        mask_p=task_p,
+                    )
                 )
             if sibling_specs:
                 per_n = {}
@@ -534,7 +867,16 @@ def adapt(model, views, spec, args, device, scaler):
                     }
                     if multi_criteria:
                         sib_entry.update(
-                            compute_selection_rank_agreement(initial_logits, criterion, tau=args.tau, n=sib_n)
+                            compute_selection_rank_agreement(
+                                initial_logits,
+                                criterion,
+                                tau=args.tau,
+                                n=sib_n,
+                                image_features=image_features,
+                                text_features=text_features,
+                                logit_scale_exp=logit_scale_exp,
+                                mask_p=task_p,
+                            )
                         )
                     per_n[sib_n] = sib_entry
                 diagnostics['_per_n_diagnostics'] = per_n
@@ -550,38 +892,61 @@ def adapt(model, views, spec, args, device, scaler):
 def build_tasks(args):
     criteria = getattr(args, 'selection_criteria', [DEFAULT_SELECTION_CRITERION])
     selections = resolve_selection_settings(args)
+    mask_p_list = normalize_mask_p_values(getattr(args, 'mask_p', DEFAULTS['mask_p']))
     tasks = []
     for parent in base.build_tasks(args):
         seed_root = Path(parent['task_root'])
         for selection in selections:
             for criterion in criteria:
                 selection_label = 'selection_' + criterion
+                uses_de2_sel = criterion in DELTA_ENERGY2_SELECTION_CRITERIA
                 for loss_function in args.loss_functions:
+                    uses_de2_loss = loss_function in DELTA_ENERGY2_LOSSES
+                    p_candidates = mask_p_list if (uses_de2_sel or uses_de2_loss) else [None]
                     weights = args.lambdas if loss_function in WEIGHTED_LOSSES else [None]
                     for weight in weights:
-                        spec = dict(parent)
-                        task_n = int(parent['n'])
-                        spec['n'] = task_n
-                        spec['args'] = {**parent['args'], **selection, 'n': task_n}
-                        selection_n = task_n if criterion in N_DEPENDENT_SELECTION_CRITERIA else None
-                        loss_n = task_n if loss_function in DELTA_ENERGY_LOSSES else None
-                        if selection_n is not None and loss_n is not None and selection_n != loss_n:
-                            raise ValueError(f'Mismatched Delta Energy n: selection_n={selection_n}, loss_n={loss_n}')
-                        label = 'loss_' + loss_function
-                        if weight is not None:
-                            label += '__lambda_' + shared.rate_slug(weight)
-                        task_dir = seed_root.parent / selection['selection_key'] / selection_label / label / seed_root.name
-                        spec.update(**selection,
-                                    selection_criterion=criterion,
-                                    selection_definition=SELECTION_CRITERIA[criterion],
-                                    selection_n=selection_n,
-                                    loss_function=loss_function, lambda_weight=weight,
-                                    loss_n=loss_n,
-                                    task_root=str(task_dir),
-                                    loss_definition=LOSS_FUNCTIONS[loss_function], loss_protocol=LOSS_PROTOCOL)
-                        # Energy is part of optimization even if its evaluation plots are disabled.
-                        spec['energy_definition'] = base.DEFINITION
-                        tasks.append(spec)
+                        for task_p in p_candidates:
+                            spec = dict(parent)
+                            task_n = int(parent['n'])
+                            spec['n'] = task_n
+                            spec['args'] = {
+                                **parent['args'],
+                                **selection,
+                                'n': task_n,
+                                'mask_p': task_p if task_p is not None else mask_p_list,
+                            }
+                            selection_n = task_n if criterion in N_DEPENDENT_SELECTION_CRITERIA else None
+                            loss_n = task_n if loss_function in DELTA_ENERGY_LOSSES else None
+                            if selection_n is not None and loss_n is not None and selection_n != loss_n:
+                                raise ValueError(f'Mismatched Delta Energy n: selection_n={selection_n}, loss_n={loss_n}')
+                            selection_p = task_p if uses_de2_sel else None
+                            loss_p = task_p if uses_de2_loss else None
+                            if selection_p is not None and loss_p is not None and selection_p != loss_p:
+                                raise ValueError(f'Mismatched Delta Energy 2 mask_p: selection_p={selection_p}, loss_p={loss_p}')
+                            label = 'loss_' + loss_function
+                            if weight is not None:
+                                label += '__lambda_' + shared.rate_slug(weight)
+                            if task_p is not None and len(mask_p_list) > 1:
+                                label += '__p_' + format_mask_p_slug(task_p)
+                            task_dir = seed_root.parent / selection['selection_key'] / selection_label / label / seed_root.name
+                            spec.update(
+                                **selection,
+                                selection_criterion=criterion,
+                                selection_definition=SELECTION_CRITERIA[criterion],
+                                selection_n=selection_n,
+                                selection_p=selection_p,
+                                loss_function=loss_function,
+                                lambda_weight=weight,
+                                loss_n=loss_n,
+                                loss_p=loss_p,
+                                mask_p=task_p,
+                                task_root=str(task_dir),
+                                loss_definition=LOSS_FUNCTIONS[loss_function],
+                                loss_protocol=LOSS_PROTOCOL,
+                            )
+                            # Energy is part of optimization even if its evaluation plots are disabled.
+                            spec['energy_definition'] = base.DEFINITION
+                            tasks.append(spec)
     return tasks
 
 
@@ -596,6 +961,7 @@ def accuracy_row(result):
         'selection_key': 'default',
         'selection_count': result.get('args', {}).get('selection_count') if isinstance(result.get('args'), dict) else None,
         'selection_criterion': DEFAULT_SELECTION_CRITERION,
+        'mask_p': None,
     }
     row = {key: result.get(key, defaults[key]) if key in defaults else result[key] for key in keys}
     row['top1_gain'] = row['tpt_top1'] - row['zero_shot_top1']
@@ -615,6 +981,7 @@ def selection_summary_row(result):
         'selected_entropy_mean': result.get('selected_entropy_mean'),
         'selected_energy_mean': result.get('selected_energy_mean'),
         'selected_delta_energy_mean': result.get('selected_delta_energy_mean'),
+        'selected_delta_energy2_mean': result.get('selected_delta_energy2_mean'),
         'wrong_to_correct': w2c,
         'correct_to_wrong': c2w,
         'net_correct_gain': net_gain,
@@ -635,6 +1002,11 @@ def ranking_correlation_rows(results):
         if not isinstance(info, dict):
             continue
         criterion = result.get('selection_criterion') or info.get('selection_criterion') or DEFAULT_SELECTION_CRITERION
+        selection_p = result.get('selection_p')
+        if selection_p is None and criterion in DELTA_ENERGY2_SELECTION_CRITERIA:
+            selection_p = result.get('mask_p')
+        if selection_p is not None:
+            selection_p = validate_mask_p_scalar(selection_p)
         views = info.get('views')
         if views is None and isinstance(result.get('args'), dict):
             views = result['args'].get('views')
@@ -646,6 +1018,7 @@ def ranking_correlation_rows(results):
             float(result['tau']),
             int(result['n']),
             criterion,
+            selection_p,
         )
         candidate = {
             'dataset': result['dataset'],
@@ -655,6 +1028,7 @@ def ranking_correlation_rows(results):
             'tau': result['tau'],
             'n': result['n'],
             'selection_criterion': criterion,
+            'mask_p': selection_p,
             'reference_criterion': info.get('reference_criterion', DEFAULT_SELECTION_CRITERION),
             'samples': info['samples'],
             'valid_samples': info['valid_samples'],
@@ -686,6 +1060,7 @@ def ranking_correlation_rows(results):
             int(r['views'] or 0),
             criteria_order.index(r['selection_criterion']) if r['selection_criterion'] in criteria_order else len(criteria_order),
             r['selection_criterion'],
+            -1.0 if r.get('mask_p') is None else float(r['mask_p']),
             int(r['seed']),
         ),
     )
@@ -704,6 +1079,7 @@ def write_task_accuracy(root, records, result):
         ('optimizer_entropy', 'selected_entropy_mean'),
         ('optimizer_energy', 'selected_energy_mean'),
         ('optimizer_delta_energy', 'selected_delta_energy_mean'),
+        ('optimizer_delta_energy2', 'selected_delta_energy2_mean'),
     ):
         if records and all(src_field in r for r in records):
             result[dst_field] = statistics.mean(r[src_field] for r in records)
@@ -731,11 +1107,39 @@ def write_task_accuracy(root, records, result):
     base.write_tables(root, 'selection_summary', [selection_summary_row(result)])
 
 
-def _formula_label(loss_name, lambda_weight):
+def _has_multiple_mask_p(rows: list[dict]) -> bool:
+    ps = {validate_mask_p_scalar(r['mask_p']) for r in rows if r.get('mask_p') is not None}
+    return len(ps) > 1
+
+
+def _row_selection_p(row: dict) -> float | None:
+    if row.get('selection_criterion') in DELTA_ENERGY2_SELECTION_CRITERIA and row.get('mask_p') is not None:
+        return validate_mask_p_scalar(row['mask_p'])
+    return None
+
+
+def _row_loss_p(row: dict) -> float | None:
+    if row.get('loss_function') in DELTA_ENERGY2_LOSSES and row.get('mask_p') is not None:
+        return validate_mask_p_scalar(row['mask_p'])
+    return None
+
+
+def _criterion_display(criterion: str, mask_p=None, *, show_p: bool = False) -> str:
+    if show_p and criterion in DELTA_ENERGY2_SELECTION_CRITERIA and mask_p is not None:
+        return f'{criterion} (p={format_mask_p_percent(mask_p)})'
+    return criterion
+
+
+def _formula_label(loss_name, lambda_weight, mask_p=None, *, show_p: bool = False):
     base_label = accuracy_plots.ALL_LOSS_LABELS.get(loss_name, loss_name)
-    if lambda_weight is None:
+    parts = []
+    if lambda_weight is not None:
+        parts.append(f'λ={float(lambda_weight):g}')
+    if show_p and loss_name in DELTA_ENERGY2_LOSSES and mask_p is not None:
+        parts.append(f'p={format_mask_p_percent(mask_p)}')
+    if not parts:
         return base_label
-    return f'{base_label} (λ={float(lambda_weight):g})'
+    return f"{base_label} ({', '.join(parts)})"
 
 
 def _accuracy_sort_key(row):
@@ -752,9 +1156,11 @@ def _accuracy_sort_key(row):
         str(row.get('selection_key') or 'default'),
         criteria_order.index(criterion) if criterion in criteria_order else len(criteria_order),
         criterion,
+        -1.0 if _row_selection_p(row) is None else float(_row_selection_p(row)),
         loss_order.index(loss_name) if loss_name in loss_order else len(loss_order),
         loss_name,
         -1.0 if row.get('lambda_weight') is None else float(row['lambda_weight']),
+        -1.0 if _row_loss_p(row) is None else float(_row_loss_p(row)),
         int(row.get('seed', -1)),
     )
 
@@ -781,6 +1187,7 @@ def _fmt_optional_int(val, signed=False):
 def _render_ranking_correlation_table(ranking_rows: list[dict]) -> list[str]:
     if not ranking_rows:
         return []
+    show_p = _has_multiple_mask_p(ranking_rows)
     lines = [
         '> 注：对每张图像的全部候选视图（如 `views=64`）按各选择方案从“最优先选中”到“最后淘汰”计算偏好名次（并列取平均名次），与 `low_entropy` 偏好名次逐视图配对计算带并列校正的 Kendall\'s Tau（tau-b）与 Spearman\'s Rho；均值与总体标准差（`ddof=0`）在有效图像上统计。',
         '',
@@ -789,6 +1196,7 @@ def _render_ranking_correlation_table(ranking_rows: list[dict]) -> list[str]:
     ]
     for r in ranking_rows:
         views_str = 'n/a' if r.get('views') is None else str(r['views'])
+        crit_str = _criterion_display(r['selection_criterion'], r.get('mask_p'), show_p=show_p)
         kt_str = (
             'n/a' if r['kendall_tau_mean'] is None
             else f"{r['kendall_tau_mean']:+.4f} ± {r['kendall_tau_std']:.4f}"
@@ -799,7 +1207,7 @@ def _render_ranking_correlation_table(ranking_rows: list[dict]) -> list[str]:
         )
         lines.append(
             f"| {r['dataset']} | {r['model']} | {r['seed']} | {views_str} | {r['tau']:g} | {r['n']} | "
-            f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | "
+            f"`{crit_str}` | `{r['reference_criterion']}` | "
             f"{r['valid_samples']} / {r['samples']} | {kt_str} | {sr_str} |"
         )
     lines.append('')
@@ -810,6 +1218,7 @@ def _render_selection_effect_tables(selection_rows: list[dict], *, heading_prefi
     ordered = sorted(selection_rows, key=_accuracy_sort_key)
     if not ordered:
         return []
+    show_p = _has_multiple_mask_p(ordered)
     global_best = max(r['tpt_top1'] for r in ordered)
     is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
     loss_order = list(accuracy_plots.ALL_LOSS_LABELS)
@@ -821,7 +1230,7 @@ def _render_selection_effect_tables(selection_rows: list[dict], *, heading_prefi
             row['dataset'], row['model'], row['seed'], row['n'],
             row['learning_rate'], row['tau'],
             row.get('selection_key') or 'default', row.get('selection_count'),
-            row['loss_function'], row['lambda_weight'],
+            row['loss_function'], row['lambda_weight'], _row_loss_p(row),
         )
         grouped[g_key].append(row)
 
@@ -831,21 +1240,23 @@ def _render_selection_effect_tables(selection_rows: list[dict], *, heading_prefi
             str(k[0]), str(k[1]), float(k[4]), float(k[5]), int(k[3]), str(k[6]), int(k[2]),
             loss_order.index(k[8]) if k[8] in loss_order else len(loss_order), k[8],
             -1.0 if k[9] is None else float(k[9]),
+            -1.0 if k[10] is None else float(k[10]),
         ),
     )
     lines = []
     for idx, g_key in enumerate(sorted_keys, 1):
-        dataset, model, seed, n, lr, tau, sel_key, sel_cnt, loss_name, lam = g_key
+        dataset, model, seed, n, lr, tau, sel_key, sel_cnt, loss_name, lam, loss_p = g_key
         group = sorted(
             grouped[g_key],
             key=lambda r: (
                 criteria_order.index(r['selection_criterion'])
                 if r['selection_criterion'] in criteria_order else len(criteria_order),
                 r['selection_criterion'],
+                -1.0 if _row_selection_p(r) is None else float(_row_selection_p(r)),
             ),
         )
         group_best = max(r['tpt_top1'] for r in group)
-        formula = _formula_label(loss_name, lam)
+        formula = _formula_label(loss_name, lam, loss_p, show_p=show_p)
         lines += [
             f'{heading_prefix}{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | Loss = **{formula}**（Zero-Shot `{group[0]["zero_shot_top1"]*100:.2f}%`）',
             '',
@@ -855,7 +1266,8 @@ def _render_selection_effect_tables(selection_rows: list[dict], *, heading_prefi
         for row in group:
             best = math.isclose(row['tpt_top1'], group_best, rel_tol=0.0, abs_tol=1e-12)
             star = ' ★' if is_global_best(row['tpt_top1']) else ''
-            crit_cell = _bold_if(f"`{row['selection_criterion']}`", best)
+            crit_disp = _criterion_display(row['selection_criterion'], row.get('mask_p'), show_p=show_p)
+            crit_cell = _bold_if(f"`{crit_disp}`", best)
             acc_cell = _bold_if(f"{row['tpt_top1']*100:.2f}%{star}", best)
             net_cell = _bold_if(_fmt_optional_int(row.get('net_correct_gain'), signed=True), best)
             lines.append(
@@ -886,6 +1298,7 @@ def format_ranking_correlation_markdown(ranking_rows: list[dict], *, complete: b
 def format_average_ranking_correlation_markdown(averages: list[dict], *, complete: bool = True) -> str:
     if not averages:
         return '# 跨 Seed 多选择方案全视图排序一致性汇总\n\n暂无已完成全部配置 seed 的组合。\n'
+    show_p = _has_multiple_mask_p(averages)
     lines = [
         '# 跨 Seed 多选择方案全视图排序一致性汇总（与 `low_entropy` 对比）',
         '',
@@ -896,13 +1309,14 @@ def format_average_ranking_correlation_markdown(averages: list[dict], *, complet
     ]
     for r in averages:
         views_str = 'n/a' if r.get('views') is None else str(r['views'])
+        crit_str = _criterion_display(r['selection_criterion'], r.get('mask_p'), show_p=show_p)
         kt_m = 'n/a' if r['kendall_tau_mean_across_seeds'] is None else f"{r['kendall_tau_mean_across_seeds']:+.4f}"
         kt_s = 'n/a' if r['kendall_tau_seed_std'] is None else f"{r['kendall_tau_seed_std']:.4f}"
         sr_m = 'n/a' if r['spearman_rho_mean_across_seeds'] is None else f"{r['spearman_rho_mean_across_seeds']:+.4f}"
         sr_s = 'n/a' if r['spearman_rho_seed_std'] is None else f"{r['spearman_rho_seed_std']:.4f}"
         lines.append(
             f"| {r['dataset']} | {r['model']} | {r['seeds']} | {views_str} | {r['tau']:g} | {r['n']} | "
-            f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | {kt_m} | {kt_s} | {sr_m} | {sr_s} |"
+            f"`{crit_str}` | `{r['reference_criterion']}` | {kt_m} | {kt_s} | {sr_m} | {sr_s} |"
         )
     return '\n'.join(lines).rstrip() + '\n'
 
@@ -947,14 +1361,16 @@ def format_selection_summary_markdown(selection_rows: list[dict], ranking_rows: 
         '| --- | --- | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ]
     global_best = max(r['tpt_top1'] for r in ordered)
+    show_p = _has_multiple_mask_p(ordered)
     for row in ordered:
         best = math.isclose(row['tpt_top1'], global_best, rel_tol=0.0, abs_tol=1e-12)
-        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
+        crit_str = _criterion_display(row['selection_criterion'], row.get('mask_p'), show_p=show_p)
         acc_str = _bold_if(f"{row['tpt_top1']*100:.2f}%{' ★' if best else ''}", best)
         lines.append(
             f"| {row['dataset']} | {row['model']} | {row['seed']} | {row['n']} | "
             f"{_selection_display(row.get('selection_key'), row.get('selection_count'))} | {formula} | "
-            f"`{row['selection_criterion']}` | {_fmt_optional_float(row.get('selected_entropy_mean'))} | "
+            f"`{crit_str}` | {_fmt_optional_float(row.get('selected_entropy_mean'))} | "
             f"{_fmt_optional_float(row.get('selected_energy_mean'))} | "
             f"{_fmt_optional_float(row.get('selected_delta_energy_mean'))} | "
             f"{_fmt_optional_int(row.get('wrong_to_correct'))} | {_fmt_optional_int(row.get('correct_to_wrong'))} | "
@@ -975,6 +1391,7 @@ def format_average_selection_summary_markdown(averages: list[dict], avg_ranking_
         '',
     ]
     if avg_ranking_rows:
+        rank_show_p = _has_multiple_mask_p(avg_ranking_rows)
         lines += [
             '## 1. 跨 Seed 全视图排序一致性对比（与 `low_entropy` 对比）',
             '',
@@ -983,11 +1400,12 @@ def format_average_selection_summary_markdown(averages: list[dict], avg_ranking_
         ]
         for r in avg_ranking_rows:
             views_str = 'n/a' if r.get('views') is None else str(r['views'])
+            crit_str = _criterion_display(r['selection_criterion'], r.get('mask_p'), show_p=rank_show_p)
             kt_m = 'n/a' if r['kendall_tau_mean_across_seeds'] is None else f"{r['kendall_tau_mean_across_seeds']:+.4f}"
             sr_m = 'n/a' if r['spearman_rho_mean_across_seeds'] is None else f"{r['spearman_rho_mean_across_seeds']:+.4f}"
             lines.append(
                 f"| {r['dataset']} | {r['model']} | {r['seeds']} | {views_str} | {r['tau']:g} | {r['n']} | "
-                f"`{r['selection_criterion']}` | `{r['reference_criterion']}` | {kt_m} | {sr_m} |"
+                f"`{crit_str}` | `{r['reference_criterion']}` | {kt_m} | {sr_m} |"
             )
         lines.append('')
     lines += [
@@ -997,9 +1415,11 @@ def format_average_selection_summary_markdown(averages: list[dict], avg_ranking_
         '| --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ]
     global_best = max(r['tpt_top1_mean'] for r in ordered)
+    show_p = _has_multiple_mask_p(ordered)
     for row in ordered:
         best = math.isclose(row['tpt_top1_mean'], global_best, rel_tol=0.0, abs_tol=1e-12)
-        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
+        crit_str = _criterion_display(row['selection_criterion'], row.get('mask_p'), show_p=show_p)
         acc_str = _bold_if(f"{row['tpt_top1_mean']*100:.2f}%{' ★' if best else ''}", best)
         net_val = row.get('net_correct_gain_mean')
         net_str = 'n/a' if net_val is None else f'{net_val:+.1f}'
@@ -1008,7 +1428,7 @@ def format_average_selection_summary_markdown(averages: list[dict], avg_ranking_
         lines.append(
             f"| {row['dataset']} | {row['model']} | {row['seeds']} | {row['n']} | "
             f"{_selection_display(row.get('selection_key'), row.get('selection_count'))} | {formula} | "
-            f"`{row['selection_criterion']}` | {_fmt_optional_float(row.get('selected_entropy_mean_mean'))} | "
+            f"`{crit_str}` | {_fmt_optional_float(row.get('selected_entropy_mean_mean'))} | "
             f"{_fmt_optional_float(row.get('selected_energy_mean_mean'))} | "
             f"{_fmt_optional_float(row.get('selected_delta_energy_mean_mean'))} | "
             f"{'n/a' if w2c_val is None else f'{w2c_val:.1f}'} | {'n/a' if c2w_val is None else f'{c2w_val:.1f}'} | "
@@ -1028,6 +1448,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
     global_best = max(r['tpt_top1'] for r in ordered)
     is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
     global_winners = [r for r in ordered if is_global_best(r['tpt_top1'])]
+    show_p = _has_multiple_mask_p(ordered)
 
     if planned_total is not None:
         status_text = (
@@ -1045,11 +1466,13 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         f'- **当前全局最优 TPT Top-1**：**{global_best * 100:.2f}%**（`{global_best:.6f}`）',
     ]
     for winner in global_winners:
+        win_crit = _criterion_display(winner['selection_criterion'], winner.get('mask_p'), show_p=show_p)
+        win_formula = _formula_label(winner['loss_function'], winner['lambda_weight'], winner.get('mask_p'), show_p=show_p)
         lines.append(
             f"  - `{winner['dataset']}` | `{winner['model']}` | `seed={winner['seed']}` | `n={winner['n']}` | "
             f"`LR={winner['learning_rate']:g}` | `τ={winner['tau']:g}` | "
             f"`{_selection_display(winner.get('selection_key'), winner.get('selection_count'))}` | "
-            f"`selection={winner['selection_criterion']}` | **{_formula_label(winner['loss_function'], winner['lambda_weight'])}** "
+            f"`selection={win_crit}` | **{win_formula}** "
             f"（Zero-Shot `{winner['zero_shot_top1']*100:.2f}%`，增益 **{winner['top1_gain']*100:+.2f} pp**）"
         )
     lines += [
@@ -1058,7 +1481,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         '',
     ]
 
-    # Group by (dataset, model, lr, tau, n, selection_key, selection_count, seed, selection_criterion)
+    # Group by (dataset, model, lr, tau, n, selection_key, selection_count, seed, selection_criterion, selection_p)
     criterion_groups: dict[tuple, list[dict]] = defaultdict(list)
     parent_groups: dict[tuple, list[dict]] = defaultdict(list)
     dataset_groups: dict[str, list[dict]] = defaultdict(list)
@@ -1066,7 +1489,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         c_key = (
             row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
             row.get('selection_key') or 'default', row.get('selection_count'),
-            row['seed'], row['selection_criterion'],
+            row['seed'], row['selection_criterion'], _row_selection_p(row),
         )
         p_key = (
             row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
@@ -1083,17 +1506,21 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         '| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |',
     ]
     for c_key, group in criterion_groups.items():
-        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion = c_key
+        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion, sel_p = c_key
+        crit_disp = _criterion_display(criterion, sel_p, show_p=show_p)
         cat_best = max(r['tpt_top1'] for r in group)
         winners = [r for r in group if math.isclose(r['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)]
         entropy_base = next((r['tpt_top1'] for r in group if r['loss_function'] == 'entropy'), None)
-        winner_names = ' / '.join(_formula_label(w['loss_function'], w['lambda_weight']) for w in winners)
+        winner_names = ' / '.join(
+            _formula_label(w['loss_function'], w['lambda_weight'], w.get('mask_p'), show_p=show_p)
+            for w in winners
+        )
         star = ' ★' if is_global_best(cat_best) else ''
         gain_zs = winners[0]['top1_gain'] * 100
         gain_h = 'n/a' if entropy_base is None else f'**{(cat_best - entropy_base) * 100:+.2f}**'
         lines.append(
             f"| {dataset} | {model} | {seed} | {n} | {lr:g} | {tau:g} | {_selection_display(sel_key, sel_cnt)} | "
-            f"`{criterion}` | {len(group)} | {winners[0]['zero_shot_top1']*100:.2f}% | "
+            f"`{crit_disp}` | {len(group)} | {winners[0]['zero_shot_top1']*100:.2f}% | "
             f"**{winner_names}** | **{cat_best*100:.2f}%{star}** | **{gain_zs:+.2f}** | {gain_h} |"
         )
 
@@ -1110,7 +1537,8 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
             d_win = next(r for r in d_rows if math.isclose(r['tpt_top1'], d_best, rel_tol=0.0, abs_tol=1e-12))
             cfg_desc = (
                 f"{d_win['model']} | seed={d_win['seed']} | n={d_win['n']} | "
-                f"{d_win['selection_criterion']} | {_formula_label(d_win['loss_function'], d_win['lambda_weight'])}"
+                f"{_criterion_display(d_win['selection_criterion'], d_win.get('mask_p'), show_p=show_p)} | "
+                f"{_formula_label(d_win['loss_function'], d_win['lambda_weight'], d_win.get('mask_p'), show_p=show_p)}"
             )
             lines.append(
                 f"| {dataset} | {len(d_rows)} | {d_win['zero_shot_top1']*100:.2f}% | **{cfg_desc}** | "
@@ -1131,7 +1559,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
             inv_key = (
                 row['dataset'], row['model'], row['seed'], row['learning_rate'], row['tau'],
                 row.get('selection_key') or 'default', row.get('selection_count'),
-                row['selection_criterion'], row['loss_function'], row['lambda_weight'],
+                row['selection_criterion'], row['loss_function'], row['lambda_weight'], row.get('mask_p'),
                 row['samples'], round(float(row['zero_shot_top1']), 12), round(float(row['tpt_top1']), 12),
             )
             if inv_key not in invariant_buckets:
@@ -1153,26 +1581,31 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
             n_str, row = tag, payload
         best = is_global_best(row['tpt_top1'])
         lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
-        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        crit_disp = _criterion_display(row['selection_criterion'], row.get('mask_p'), show_p=show_p)
+        formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
         acc_str = f"{row['tpt_top1']*100:.2f}%{' ★' if best else ''}"
         gain_str = f"{row['top1_gain']*100:+.2f}"
         lines.append(
             f"| {row['dataset']} | {row['model']} | {row['seed']} | {row['learning_rate']:g} | {row['tau']:g} | "
             f"{n_str} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
-            f"`{row['selection_criterion']}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
+            f"`{crit_disp}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
             f"{_bold_if(formula, best)} | {row['samples']} | {row['zero_shot_top1']*100:.2f}% | "
             f"{_bold_if(acc_str, best)} | {_bold_if(gain_str, best)} |"
         )
 
     lines += ['', '## 3. 分类别结果：按视图筛选凭据（By Selection Criterion）', '']
     for idx, (c_key, group) in enumerate(criterion_groups.items(), 1):
-        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion = c_key
+        dataset, model, lr, tau, n, sel_key, sel_cnt, seed, criterion, sel_p = c_key
+        crit_disp = _criterion_display(criterion, sel_p, show_p=show_p)
         cat_best = max(r['tpt_top1'] for r in group)
         entropy_base = next((r['tpt_top1'] for r in group if r['loss_function'] == 'entropy'), None)
         winners = [r for r in group if math.isclose(r['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)]
-        winner_text = ' / '.join(_formula_label(w['loss_function'], w['lambda_weight']) for w in winners)
+        winner_text = ' / '.join(
+            _formula_label(w['loss_function'], w['lambda_weight'], w.get('mask_p'), show_p=show_p)
+            for w in winners
+        )
         lines += [
-            f'### 3.{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={criterion}`',
+            f'### 3.{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={crit_disp}`',
             '',
             f"- 已完成 **{len(group)}** 个目标 | Zero-Shot = `{group[0]['zero_shot_top1']*100:.2f}%` | "
             f"当前组内最优：**{winner_text}**（**{cat_best*100:.2f}%**，较 Zero-Shot **{winners[0]['top1_gain']*100:+.2f} pp**）",
@@ -1183,7 +1616,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
         for row in group:
             best = math.isclose(row['tpt_top1'], cat_best, rel_tol=0.0, abs_tol=1e-12)
             lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
-            formula = _formula_label(row['loss_function'], row['lambda_weight'])
+            formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
             star = ' ★' if is_global_best(row['tpt_top1']) else ''
             acc_str = f"{row['tpt_top1']*100:.2f}%{star}"
             gain_zs = f"{row['top1_gain']*100:+.2f}"
@@ -1201,20 +1634,28 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
     for idx, (p_key, group) in enumerate(parent_groups.items(), 1):
         dataset, model, lr, tau, n, sel_key, sel_cnt, seed = p_key
         criteria = sorted(
-            {r['selection_criterion'] for r in group},
-            key=lambda c: (criteria_order.index(c) if c in criteria_order else len(criteria_order), c),
-        )
-        methods = sorted(
-            {(r['loss_function'], r['lambda_weight']) for r in group},
-            key=lambda pair: (
-                loss_order.index(pair[0]) if pair[0] in loss_order else len(loss_order),
-                pair[0],
-                -1.0 if pair[1] is None else float(pair[1]),
+            {(r['selection_criterion'], _row_selection_p(r)) for r in group},
+            key=lambda cp: (
+                criteria_order.index(cp[0]) if cp[0] in criteria_order else len(criteria_order),
+                cp[0],
+                -1.0 if cp[1] is None else float(cp[1]),
             ),
         )
-        by_cell = {(r['loss_function'], r['lambda_weight'], r['selection_criterion']): r for r in group}
+        methods = sorted(
+            {(r['loss_function'], r['lambda_weight'], _row_loss_p(r)) for r in group},
+            key=lambda triple: (
+                loss_order.index(triple[0]) if triple[0] in loss_order else len(loss_order),
+                triple[0],
+                -1.0 if triple[1] is None else float(triple[1]),
+                -1.0 if triple[2] is None else float(triple[2]),
+            ),
+        )
+        by_cell = {
+            (r['loss_function'], r['lambda_weight'], _row_loss_p(r), r['selection_criterion'], _row_selection_p(r)): r
+            for r in group
+        }
         setting_best = max(r['tpt_top1'] for r in group)
-        header_cols = ' | '.join(f'`{c}` (%)' for c in criteria)
+        header_cols = ' | '.join(f'`{_criterion_display(c, sp, show_p=show_p)}` (%)' for c, sp in criteria)
         sep_cols = ' | '.join('---:' for _ in criteria)
         lines += [
             f'### 4.{idx} `{dataset}` | `{model}` | `seed={seed}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}`',
@@ -1222,17 +1663,18 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
             f'| Loss 公式 | loss_function | λ | {header_cols} | 该 Loss 当前最优 (%) | 最优筛选凭据 |',
             f'| --- | --- | ---: | {sep_cols} | ---: | --- |',
         ]
-        for loss_name, lam in methods:
-            present = [by_cell[(loss_name, lam, c)] for c in criteria if (loss_name, lam, c) in by_cell]
+        for loss_name, lam, lp in methods:
+            present = [by_cell[(loss_name, lam, lp, c, sp)] for c, sp in criteria if (loss_name, lam, lp, c, sp) in by_cell]
             row_best = max(r['tpt_top1'] for r in present)
             is_setting_best = math.isclose(row_best, setting_best, rel_tol=0.0, abs_tol=1e-12)
             best_criteria = [
-                c for c in criteria
-                if (loss_name, lam, c) in by_cell and math.isclose(by_cell[(loss_name, lam, c)]['tpt_top1'], row_best, rel_tol=0.0, abs_tol=1e-12)
+                _criterion_display(c, sp, show_p=show_p) for c, sp in criteria
+                if (loss_name, lam, lp, c, sp) in by_cell
+                and math.isclose(by_cell[(loss_name, lam, lp, c, sp)]['tpt_top1'], row_best, rel_tol=0.0, abs_tol=1e-12)
             ]
             cells = []
-            for c in criteria:
-                cell = by_cell.get((loss_name, lam, c))
+            for c, sp in criteria:
+                cell = by_cell.get((loss_name, lam, lp, c, sp))
                 if cell is None:
                     cells.append('—')
                 else:
@@ -1240,7 +1682,7 @@ def format_accuracy_markdown(rows: list[dict], *, complete: bool = True, planned
                     star = ' ★' if is_global_best(cell['tpt_top1']) else ''
                     cells.append(_bold_if(f"{cell['tpt_top1']*100:.2f}%{star}", win))
             lam_str = '—' if lam is None else f'{lam:g}'
-            formula = _formula_label(loss_name, lam)
+            formula = _formula_label(loss_name, lam, lp, show_p=show_p)
             best_star = ' ★' if is_global_best(row_best) else ''
             lines.append(
                 f"| {_bold_if(formula, is_setting_best)} | {_bold_if(loss_name, is_setting_best)} | "
@@ -1280,6 +1722,7 @@ def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = T
     global_best = max(r['tpt_top1_mean'] for r in ordered)
     is_global_best = lambda val: math.isclose(val, global_best, rel_tol=0.0, abs_tol=1e-12)
     winners = [r for r in ordered if is_global_best(r['tpt_top1_mean'])]
+    show_p = _has_multiple_mask_p(ordered)
 
     lines = [
         '# TPT Loss Function 跨 Seed 平均准确率汇总',
@@ -1289,10 +1732,12 @@ def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = T
     ]
     for w in winners:
         sd_note = '' if w['tpt_top1_seed_std'] is None else f" ± {w['tpt_top1_seed_std']*100:.2f}%"
+        w_crit = _criterion_display(w['selection_criterion'], w.get('mask_p'), show_p=show_p)
+        w_formula = _formula_label(w['loss_function'], w['lambda_weight'], w.get('mask_p'), show_p=show_p)
         lines.append(
             f"  - `{w['dataset']}` | `{w['model']}` | `seeds={w['seeds']}` | `n={w['n']}` | "
             f"`{_selection_display(w.get('selection_key'), w.get('selection_count'))}` | "
-            f"`selection={w['selection_criterion']}` | **{_formula_label(w['loss_function'], w['lambda_weight'])}** "
+            f"`selection={w_crit}` | **{w_formula}** "
             f"（**{w['tpt_top1_mean']*100:.2f}%{sd_note}**，较 Zero-Shot **{w['top1_gain_mean']*100:+.2f} pp**）"
         )
     lines += [
@@ -1305,14 +1750,15 @@ def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = T
     for row in ordered:
         best = is_global_best(row['tpt_top1_mean'])
         lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
-        formula = _formula_label(row['loss_function'], row['lambda_weight'])
+        crit_disp = _criterion_display(row['selection_criterion'], row.get('mask_p'), show_p=show_p)
+        formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
         sd_str = 'n/a' if row['tpt_top1_seed_std'] is None else f"{row['tpt_top1_seed_std']*100:.2f}"
         acc_str = f"{row['tpt_top1_mean']*100:.2f}%{' ★' if best else ''}"
         gain_str = f"{row['top1_gain_mean']*100:+.2f}"
         lines.append(
             f"| {row['dataset']} | {row['model']} | {row['seeds']} | {row['learning_rate']:g} | {row['tau']:g} | "
             f"{row['n']} | {_selection_display(row.get('selection_key'), row.get('selection_count'))} | "
-            f"`{row['selection_criterion']}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
+            f"`{crit_disp}` | {_bold_if(row['loss_function'], best)} | {_bold_if(lam_str, best)} | "
             f"{_bold_if(formula, best)} | {row['zero_shot_top1_mean']*100:.2f}% | {_bold_if(acc_str, best)} | "
             f"{sd_str} | {_bold_if(gain_str, best)} |"
         )
@@ -1321,17 +1767,19 @@ def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = T
     for row in ordered:
         c_key = (
             row['dataset'], row['model'], row['learning_rate'], row['tau'], row['n'],
-            row.get('selection_key') or 'default', row.get('selection_count'), row['selection_criterion'],
+            row.get('selection_key') or 'default', row.get('selection_count'),
+            row['selection_criterion'], _row_selection_p(row),
         )
         criterion_groups[c_key].append(row)
 
     lines += ['', '## 2. 分类别结果：按视图筛选凭据（By Selection Criterion）', '']
     for idx, (c_key, group) in enumerate(criterion_groups.items(), 1):
-        dataset, model, lr, tau, n, sel_key, sel_cnt, criterion = c_key
+        dataset, model, lr, tau, n, sel_key, sel_cnt, criterion, sel_p = c_key
+        crit_disp = _criterion_display(criterion, sel_p, show_p=show_p)
         cat_best = max(r['tpt_top1_mean'] for r in group)
         entropy_base = next((r['tpt_top1_mean'] for r in group if r['loss_function'] == 'entropy'), None)
         lines += [
-            f'### 2.{idx} `{dataset}` | `{model}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={criterion}`',
+            f'### 2.{idx} `{dataset}` | `{model}` | `n={n}` | `LR={lr:g}` | `τ={tau:g}` | `{_selection_display(sel_key, sel_cnt)}` | `selection={crit_disp}`',
             '',
             '| loss_function | λ | 公式 | seeds | Zero-Shot 均值 (%) | TPT Top-1 均值 (%) | Seed SD (pp) | 较 Zero-Shot (pp) | 较同组 H (pp) |',
             '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |',
@@ -1339,7 +1787,7 @@ def format_average_accuracy_markdown(averages: list[dict], *, complete: bool = T
         for row in group:
             best = math.isclose(row['tpt_top1_mean'], cat_best, rel_tol=0.0, abs_tol=1e-12)
             lam_str = '—' if row['lambda_weight'] is None else f"{row['lambda_weight']:g}"
-            formula = _formula_label(row['loss_function'], row['lambda_weight'])
+            formula = _formula_label(row['loss_function'], row['lambda_weight'], row.get('mask_p'), show_p=show_p)
             sd_str = 'n/a' if row['tpt_top1_seed_std'] is None else f"{row['tpt_top1_seed_std']*100:.2f}"
             star = ' ★' if is_global_best(row['tpt_top1_mean']) else ''
             acc_str = f"{row['tpt_top1_mean']*100:.2f}%{star}"
@@ -1365,10 +1813,10 @@ def _average_ranking_rows(ranking_rows: list[dict], seeds: list[int], *, complet
     if not ranking_rows:
         return []
     criteria_order = list(SELECTION_CRITERIA)
-    keys = ('dataset', 'model', 'views', 'tau', 'n', 'selection_criterion', 'reference_criterion')
+    keys = ('dataset', 'model', 'views', 'tau', 'n', 'selection_criterion', 'mask_p', 'reference_criterion')
     grouped = defaultdict(list)
     for r in ranking_rows:
-        grouped[tuple(r[k] for k in keys)].append(r)
+        grouped[tuple(r.get(k) for k in keys)].append(r)
     output = []
     for identity, group in grouped.items():
         actual_seeds = [r['seed'] for r in group]
@@ -1398,6 +1846,7 @@ def _average_ranking_rows(ranking_rows: list[dict], seeds: list[int], *, complet
             str(r['dataset']), str(r['model']), float(r['tau']), int(r['n']), int(r['views'] or 0),
             criteria_order.index(r['selection_criterion']) if r['selection_criterion'] in criteria_order else len(criteria_order),
             r['selection_criterion'],
+            -1.0 if r.get('mask_p') is None else float(r['mask_p']),
         ),
     )
 
@@ -1512,7 +1961,8 @@ def write_accuracy_summaries(root, results, seeds, *, complete=True, planned_tot
                      'samples_per_seed': [r['samples'] for r in s_group]}
             for metric in (
                 'zero_shot_top1', 'selected_entropy_mean', 'selected_energy_mean',
-                'selected_delta_energy_mean', 'wrong_to_correct', 'correct_to_wrong',
+                'selected_delta_energy_mean', 'selected_delta_energy2_mean',
+                'wrong_to_correct', 'correct_to_wrong',
                 'net_correct_gain', 'tpt_top1', 'top1_gain',
             ):
                 vals = [r[metric] for r in s_group if r.get(metric) is not None]

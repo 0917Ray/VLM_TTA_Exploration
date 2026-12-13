@@ -1,6 +1,6 @@
 # VLM CLIP Adaptation Experiments
 
-本仓库以 OpenAI CLIP（`RN50` 与 `ViT-B/16`）为基础，在四个 ImageNet 分布偏移变体上评测 Zero-shot 与 Test-Time Prompt Tuning（TPT），提供从环境准备、数据检查、多卡并行评测、统计汇总到独立可复现科研绘图的完整工作流（`0`–`15`），涵盖视图筛选准则、提示词初始化、学习率与步数消融、逐样本学习率选择、状态转移、梯度对齐、CE Probe 子空间引导、Prompt 矩阵谱与几何结构、方向曲率、优化路径、Energy / $\Delta$Energy / Entropy 演化与损失函数对比、多视图筛选准则排序相关性矩阵及分箱准确率分析。
+本仓库以 OpenAI CLIP（`RN50` 与 `ViT-B/16`）为基础，在四个 ImageNet 分布偏移变体上评测 Zero-shot 与 Test-Time Prompt Tuning（TPT），提供从环境准备、数据检查、多卡并行评测、统计汇总到独立可复现科研绘图的完整工作流（`0`–`15`），涵盖视图筛选准则、提示词初始化、学习率与步数消融、逐样本学习率选择、状态转移、梯度对齐、CE Probe 子空间引导、Prompt 矩阵谱与几何结构、方向曲率、优化路径、Energy / $\Delta$Energy₁（Top-$n$ 置零）/ $\Delta$Energy₂（Top-$p\%$ 特征掩码）/ Entropy 演化与损失函数对比、多视图筛选准则排序相关性矩阵及分箱准确率分析。
 
 ## 核心协议与输出规范
 
@@ -144,9 +144,14 @@ python -m unittest discover -s tests -p 'test_14_*.py' -v
 - [10. EM / CE 方向曲率](guide/10_tpt_directional_curvature.md)：中心差分方向曲率配对测量、FP64/FP32 数值边界与三联分布图。
 - [11. 同一 EM 方向交叉目标测量](guide/11_tpt_em_path.md)：同一 EM 更新方向上的 EM/CE 斜率、曲率与实际步长交叉观测。
 - [12. Delta Energy / Entropy](guide/12_delta_energy_and_entropy.md)：Top-n 边际自由能与截断熵在一步 TPT 前后的变化统计。
-- [13. 多视图筛选准则与 TPT Loss 对比](guide/13_tpt_loss_functions.md)：可配置视图筛选凭据（`low_entropy` / `low_energy` / `high_delta_energy` 等）、Entropy / Energy / $\Delta$Energy 组合目标与 $\lambda$ 扫描。
-- [14. 多视图筛选准则排序相关性矩阵](guide/14_entropy_energy_rank_correlation.md)：可自定义筛选规则与多 `n` 独立准则展开、按 `dataset → model → views → seed` 分层汇总与跨随机种子平均、圆角瓷砖热力相关矩阵，以及 `low_entropy` / `low_energy` 专项对比报告与横向总览/分视图数热力图。
+- [13. 多视图筛选准则与 TPT Loss 对比](guide/13_tpt_loss_functions.md)：7 类增广视图筛选凭据（`low_entropy` / `low_energy` / `high_delta_energy` / `low_delta_energy2` / `high_delta_energy2` 等）、12 种 Entropy / Energy / $\Delta$Energy₁ / $\Delta$Energy₂ 可微目标与 $\lambda$、`mask_p` 扫描，以及全视图排序一致性与筛选效果自动汇总。
+- [14. 多视图筛选准则排序相关性矩阵](guide/14_entropy_energy_rank_correlation.md)：可自定义筛选规则与多 `n`（$\Delta E_1$）/ 多 `mask_p`（$\Delta E_2$）独立准则展开、按 `dataset → model → views → seed` 分层汇总与跨随机种子平均、圆角瓷砖热力相关矩阵，以及 `low_entropy` / `low_energy` 专项对比报告与横向总览/分视图数热力图。
 - [15. Energy / Entropy 分箱准确率](guide/15_energy_entropy_accuracy.md)：原图 Energy、Normalized Energy、Entropy 与 Normalized Entropy 区间样本分布与 Zero-Shot 准确率。
+
+### 机理分析与文献核查
+
+- [Energy 视图筛选导致 TPT 性能下降的机理与统计分析](idea/experiments_analysis/13_energy_view_selection_analysis_20261211.md)：基于 ImageNet-A 全量 7,500 样本逐视图配对记录的自由能共模偏移、多类累加偏置与纠错/误伤分析。
+- [两种 $\Delta$Energy 定义审查：当前代码实现 vs. NeurIPS 2025 原论文](idea/experiments_analysis/13_14_delta_energy_paper_vs_code_audit_20261212.md)：与 `arXiv:2510.11296` 正文/附录及官方开源代码的三方逐项对照。
 
 ### 工程与规范
 
@@ -160,6 +165,7 @@ python -m unittest discover -s tests -p 'test_14_*.py' -v
 configs/      # 正式评测与绘图 YAML 配置（evaluation/ 与 visualization/ 扁平编号对应）
 data/         # 本地归档与解压数据集（.gitignore 忽略）
 guide/        # 0–15 实验复现指南、输出规范、绘图样式与 Git 同步说明
+idea/         # 文献调研、理论推导与实验机理审查笔记（含 experiments_analysis/）
 models/       # 本地 CLIP 预训练权重（.gitignore 忽略）
 runs/         # 正式实验产物（.gitignore 忽略）
 scripts/      # 正式评测、独立绘图、离线重建与全量图包刷新入口

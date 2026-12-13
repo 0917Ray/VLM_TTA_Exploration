@@ -56,6 +56,8 @@ SHORT_CRITERIA = {
     "low_entropy": "low_H",
     "low_energy": "low_E",
     "high_delta_energy": "high_dE",
+    "low_delta_energy2": "low_dE2",
+    "high_delta_energy2": "high_dE2",
     "high_entropy": "high_H",
     "high_energy": "high_E",
 }
@@ -67,6 +69,11 @@ SHORT_LOSSES = {
     "energy": "E",
     "entropy_plus_energy": "H+{lam}E",
     "entropy_plus_exp_energy": "H+{lam}exp(E)",
+    "delta_energy2": "dE2",
+    "entropy_plus_delta_energy2": "H+{lam}dE2",
+    "neg_delta_energy2": "-dE2",
+    "entropy_minus_delta_energy2": "H-{lam}dE2",
+    "entropy_plus_exp_neg_delta_energy2": "H+{lam}exp(-dE2)",
 }
 
 
@@ -117,6 +124,11 @@ def compact_bar_description(spec: dict, device: str, phase: str, max_width: int 
         lam = spec.get("lambda_weight")
         lam_text = "" if lam is None else f"{lam:g}"
         parts.append(SHORT_LOSSES.get(spec["loss_function"], spec["loss_function"]).format(lam=lam_text))
+    p_val = spec.get("mask_p")
+    if isinstance(p_val, (int, float)) and type(p_val) is not bool:
+        parts.append(f"p={float(p_val) * 100:g}%")
+    elif isinstance(p_val, (list, tuple)) and p_val:
+        parts.append("p=" + ",".join(f"{float(v) * 100:g}%" for v in p_val))
     if phase != "computing":
         parts.append(f"[{phase}]")
     text = " ".join(p for p in parts if p)
@@ -141,6 +153,11 @@ def run_task_process(config_path: Path, device: str, position: int, *, entrypoin
         description += f" sel={spec['selection_criterion']}"
     if 'loss_function' in spec:
         description += f" {spec['loss_function']} lambda={spec['lambda_weight']}"
+    p_val = spec.get('mask_p')
+    if isinstance(p_val, (int, float)) and type(p_val) is not bool:
+        description += f" p={float(p_val):g}"
+    elif isinstance(p_val, (list, tuple)) and p_val:
+        description += f" p={list(p_val)}"
     if "selection" in spec:
         description += f" {spec['selection']['selection_key']}"
     interactive = sys.stderr.isatty()

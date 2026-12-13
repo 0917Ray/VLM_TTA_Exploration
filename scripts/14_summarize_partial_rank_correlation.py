@@ -475,7 +475,8 @@ def summarize(run_dir, output_dir=None, *, plot=True, plot_config=None, matrix_p
     seeds = config['seeds']
     raw_criteria = list(config.get('selection_criteria') or ['low_entropy', 'low_energy'])
     cfg_n = config.get('n', 1)
-    criteria = exp14.resolve_selection_criteria(raw_criteria, n=cfg_n)
+    cfg_mask_p = config.get('mask_p', 0.1)
+    criteria = exp14.resolve_selection_criteria(raw_criteria, n=cfg_n, mask_p=cfg_mask_p)
     expected_pairs = exp14.criterion_pairs(criteria)
 
     statuses = []
