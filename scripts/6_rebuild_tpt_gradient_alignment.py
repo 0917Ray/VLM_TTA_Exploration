@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -50,31 +51,51 @@ def rebuild(run_dir: Path, plot_config: Path) -> None:
             raise ValueError(f"Task identity does not match its directory: {task_path}")
         by_seed[int(result["seed"])].append((result, records))
     (artifact_path(run_dir / "COMPLETED.json")).unlink(missing_ok=True)
-    for task_path in task_paths:
-        result = _evaluation.finalize_task(artifact_scope(task_path.parent), plot_config)
-        _evaluation.atomic_write_json(task_path, result)
-        print(f"[SUCCESS] rebuilt task outputs: {artifact_scope(task_path.parent)}", flush=True)
-    all_results: list[dict[str, Any]] = []
-    all_records: list[dict[str, Any]] = []
-    for seed, tasks in sorted(by_seed.items()):
-        results = [result for result, _ in tasks]
-        records = [record for _, task_records in tasks for record in task_records]
-        root = run_dir / 'summary' / 'by_seed' / f'seed_{seed}'
-        _evaluation.write_summary_files(root, results, records, f"Seed {seed}")
-        paths = _plotting.generate_plots(plot_config, artifact_path(root / "distribution_data.csv"), root / "plots")
-        print(f"[SUCCESS] seed {seed}: {len(records)} samples, {len(paths)} figure files", flush=True)
-        all_results.extend(results)
-        all_records.extend(records)
-    root = run_dir / "summary"
-    _evaluation.write_summary_files(root, all_results, all_records, "All tasks")
-    paths = _plotting.generate_plots(plot_config, artifact_path(root / "distribution_data.csv"), root / "plots")
-    _evaluation.atomic_write_json(artifact_path(run_dir / "COMPLETED.json"), {
-        "status": "complete", "completed_at": datetime.now().astimezone().isoformat(),
-        "total_tasks": len(all_results), "expected_seeds": sorted(by_seed),
-        "completed_seeds": sorted(by_seed), "summary": str(root), "rebuilt": True,
-    })
-    (artifact_path(run_dir / "FAILED.json")).unlink(missing_ok=True)
-    print(f"[SUCCESS] pooled: {len(all_records)} samples, {len(paths)} figure files at {root}", flush=True)
+    total_stages = len(task_paths) + len(by_seed) + 1
+    with OverallProgress(total_stages, desc="Overall rebuild", unit="steps") as overall:
+        for task_path in task_paths:
+            overall.start_subtask()
+            try:
+                result = _evaluation.finalize_task(artifact_scope(task_path.parent), plot_config)
+                _evaluation.atomic_write_json(task_path, result)
+            except BaseException:
+                overall.advance(1, failed=1, finish_active=1)
+                raise
+            overall.write(f"[SUCCESS] rebuilt task outputs: {artifact_scope(task_path.parent)}")
+            overall.advance(1, finish_active=1)
+        all_results: list[dict[str, Any]] = []
+        all_records: list[dict[str, Any]] = []
+        for seed, tasks in sorted(by_seed.items()):
+            overall.start_subtask()
+            try:
+                results = [result for result, _ in tasks]
+                records = [record for _, task_records in tasks for record in task_records]
+                root = run_dir / 'summary' / 'by_seed' / f'seed_{seed}'
+                _evaluation.write_summary_files(root, results, records, f"Seed {seed}")
+                paths = _plotting.generate_plots(plot_config, artifact_path(root / "distribution_data.csv"), root / "plots")
+            except BaseException:
+                overall.advance(1, failed=1, finish_active=1)
+                raise
+            overall.write(f"[SUCCESS] seed {seed}: {len(records)} samples, {len(paths)} figure files")
+            overall.advance(1, finish_active=1)
+            all_results.extend(results)
+            all_records.extend(records)
+        overall.start_subtask()
+        try:
+            root = run_dir / "summary"
+            _evaluation.write_summary_files(root, all_results, all_records, "All tasks")
+            paths = _plotting.generate_plots(plot_config, artifact_path(root / "distribution_data.csv"), root / "plots")
+            _evaluation.atomic_write_json(artifact_path(run_dir / "COMPLETED.json"), {
+                "status": "complete", "completed_at": datetime.now().astimezone().isoformat(),
+                "total_tasks": len(all_results), "expected_seeds": sorted(by_seed),
+                "completed_seeds": sorted(by_seed), "summary": str(root), "rebuilt": True,
+            })
+            (artifact_path(run_dir / "FAILED.json")).unlink(missing_ok=True)
+        except BaseException:
+            overall.advance(1, failed=1, finish_active=1)
+            raise
+        overall.write(f"[SUCCESS] pooled: {len(all_records)} samples, {len(paths)} figure files at {root}")
+        overall.advance(1, finish_active=1)
 
 
 def main() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -16,6 +17,7 @@ import math
 import multiprocessing
 import os
 import statistics
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -643,8 +645,8 @@ def evaluate_task(
         desc=f"{device} / transition stats / lr={learning_rate:g} / seed={seed} / {dataset_name}",
         unit="image",
         position=progress_position,
-        leave=True,
-        disable=not os.isatty(1),
+        leave=(progress_position == 0),
+        disable=not sys.stderr.isatty(),
     )
     with writable(incremental_path).open("w", encoding="utf-8", buffering=1) as incremental_stream:
         for view_list, labels, sample_ids in progress:
@@ -1056,53 +1058,58 @@ def run_jobs(
     progress_lock = spawn_context.RLock()
     results: list[dict[str, Any]] = []
     results_by_seed: dict[int, list[dict[str, Any]]] = {seed: [] for seed in args.seeds}
-    with ExitStack() as stack:
-        executors = [
-            stack.enter_context(ProcessPoolExecutor(
-                max_workers=1,
-                mp_context=spawn_context,
-                initializer=initialize_progress_lock,
-                initargs=(progress_lock,),
-            ))
-            for _ in devices
-        ]
-        futures = {}
-        for position, (executor, device, device_jobs) in enumerate(
-            zip(executors, devices, assignments)
-        ):
-            for model_name, dataset_name, learning_rate, seed in device_jobs:
-                future = executor.submit(
-                    evaluate_task,
-                    serialized_args,
-                    model_name,
-                    dataset_name,
-                    learning_rate,
-                    seed,
-                    device,
-                    position,
-                    str(args.output_root / f"seed_{seed}"),
+    with OverallProgress(len(jobs), desc="Overall", unit="tasks", lock=progress_lock) as overall:
+        with ExitStack() as stack:
+            executors = [
+                stack.enter_context(ProcessPoolExecutor(
+                    max_workers=1,
+                    mp_context=spawn_context,
+                    initializer=initialize_progress_lock,
+                    initargs=(progress_lock,),
+                ))
+                for _ in devices
+            ]
+            futures = {}
+            for position, (executor, device, device_jobs) in enumerate(
+                zip(executors, devices, assignments)
+            ):
+                for model_name, dataset_name, learning_rate, seed in device_jobs:
+                    future = executor.submit(
+                        evaluate_task,
+                        serialized_args,
+                        model_name,
+                        dataset_name,
+                        learning_rate,
+                        seed,
+                        device,
+                        overall.child_position(position),
+                        str(args.output_root / f"seed_{seed}"),
+                    )
+                    futures[future] = (model_name, dataset_name, learning_rate, seed, device)
+            for future in as_completed(futures):
+                try:
+                    result = future.result()
+                except BaseException:
+                    overall.advance(1, failed=1)
+                    raise
+                results.append(result)
+                seed_results = results_by_seed[int(result["seed"])]
+                seed_results.append(result)
+                seed_results.sort(key=lambda row: (
+                    args.models.index(row["model"]),
+                    args.datasets.index(row["dataset"]),
+                    args.learning_rates.index(float(row["learning_rate"])),
+                ))
+                write_task_records(
+                    args.output_root / f"seed_{result['seed']}",
+                    seed_results,
+                    f"TPT Transition Statistics Seed {result['seed']}",
                 )
-                futures[future] = (model_name, dataset_name, learning_rate, seed, device)
-        for future in as_completed(futures):
-            result = future.result()
-            results.append(result)
-            seed_results = results_by_seed[int(result["seed"])]
-            seed_results.append(result)
-            seed_results.sort(key=lambda row: (
-                args.models.index(row["model"]),
-                args.datasets.index(row["dataset"]),
-                args.learning_rates.index(float(row["learning_rate"])),
-            ))
-            write_task_records(
-                args.output_root / f"seed_{result['seed']}",
-                seed_results,
-                f"TPT Transition Statistics Seed {result['seed']}",
-            )
-            print(
-                f"[SUCCESS] seed={result['seed']} {result['model']} {result['dataset']} "
-                f"lr={result['learning_rate']:g} tpt_top1={100 * result['tpt_top1_accuracy']:.4f}%",
-                flush=True,
-            )
+                overall.write(
+                    f"[SUCCESS] seed={result['seed']} {result['model']} {result['dataset']} "
+                    f"lr={result['learning_rate']:g} tpt_top1={100 * result['tpt_top1_accuracy']:.4f}%"
+                )
+                overall.advance(1)
     return results
 
 

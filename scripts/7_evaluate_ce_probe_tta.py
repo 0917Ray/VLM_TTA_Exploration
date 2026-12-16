@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -684,7 +685,8 @@ def run_jobs(args: argparse.Namespace, tasks: list[dict[str, Any]], worker_scrip
     process_lock, state_lock = threading.Lock(), threading.Lock()
     stopping = threading.Event()
     failures, completed, post_futures = [], [], []
-    remaining = len(tasks) + len(probes)
+    total_work = len(tasks) + len(probes)
+    remaining = total_work
     dataset_rows = {dataset: [] for dataset in args.datasets}
     dataset_counts = {dataset: 0 for dataset in args.datasets}
     tqdm.write(f"[INFO] {len(tasks)} method tasks; {len(probes)} shared probes; {len(devices)} device slots: {', '.join(devices)}", file=sys.stdout)
@@ -698,139 +700,151 @@ def run_jobs(args: argparse.Namespace, tasks: list[dict[str, Any]], worker_scrip
             (writable(artifact_path(root / "POSTPROCESS_FAILED.json"))).write_text(json.dumps({"error": str(error)}) + "\n", encoding="utf-8")
             raise
 
-    def device_loop(device: str, position: int) -> None:
-        nonlocal remaining
-        with tqdm(total=0, desc=f"{device} | waiting", position=position, unit="sample",
-                  file=sys.stdout, dynamic_ncols=True, mininterval=0.5, disable=not sys.stdout.isatty()) as bar:
-            while not stopping.is_set():
-                try:
-                    _, _, task = pending.get(timeout=0.2)
-                except Empty:
-                    with state_lock:
-                        if remaining == 0:
-                            break
-                    continue
-                root = Path(task["task_root"])
-                payload = {**task, "device_name": device,
-                           "runtime_device_name": "cuda:0" if torch.device(device).type == "cuda" else device}
-                identity = f"{device} | {task['model_name']} | {task['dataset_name']} | {task['method']} | seed={task['seed']}"
-                if task["kind"] == "method":
-                    identity += f" | lr={task['learning_rate']:g}"
-                progress_identity = f"{device} | {task['dataset_name']} | {task['method']}"
-                process = None
-                task_stage = "compute"
-                try:
-                    root.mkdir(parents=True, exist_ok=True)
-                    config = artifact_path(root / "task_launch_config.json")
-                    writable(config).write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                    tqdm.write(f"[START] {identity}", file=sys.stdout)
-                    bar.reset(total=0)
-                    bar.set_description_str(f"{progress_identity} | starting")
-                    environment = task_environment(device)
-                    environment["PYTHONUNBUFFERED"] = "1"
-                    with process_lock:
-                        if stopping.is_set():
-                            break
-                        process = subprocess.Popen(
-                            [sys.executable, "-u", str(script), "--task-config", str(config)],
-                            env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1,
-                        )
-                        active[device] = process
-                    stage = None
-                    with (writable(artifact_path(root / "worker.log"))).open("w", encoding="utf-8", buffering=1) as log:
-                        assert process.stdout is not None
-                        with process.stdout:
-                            for line in process.stdout:
-                                log.write(line)
-                                if line.startswith(PROGRESS_PREFIX):
-                                    event = json.loads(line[len(PROGRESS_PREFIX):])
-                                    if event["stage"] != stage:
-                                        stage = event["stage"]
-                                        bar.reset(total=event["total"])
-                                        bar.set_description_str(f"{progress_identity} | {stage}")
-                                        if not sys.stdout.isatty():
-                                            tqdm.write(f"[{progress_identity}] {stage}", file=sys.stdout)
-                                    bar.update(event["completed"] - bar.n)
-                                    if event["total"] and event["completed"] == event["total"]:
-                                        bar.refresh()
-                                else:
-                                    tqdm.write(f"[{progress_identity}] {line.rstrip()}", file=sys.stdout)
-                    returncode = process.wait()
-                    if returncode:
-                        raise RuntimeError(f"worker exited with code {returncode}; see {artifact_path(root / 'worker.log')}")
-                    rows = []
-                    if task["kind"] == "method":
-                        rows = json.loads((artifact_path(root / "target_summary.json")).read_text(encoding="utf-8"))
-                        expected = (task["model_name"], task["dataset_name"], task["seed"], task["learning_rate"], task["method"])
-                        if not rows or any((row["model"], row["dataset"], row["seed"], row["learning_rate"], row["method"]) != expected for row in rows):
-                            raise RuntimeError("Worker results do not match their assigned task")
-                    elif not (artifact_path(root / "probe_state.pt")).is_file():
-                        raise RuntimeError("Probe worker did not save probe_state.pt")
-                    if task["kind"] == "method":
-                        task_stage = "postprocess"
-                        persist_task_outputs(args, root, rows)
-                    else:
-                        (writable(artifact_path(root / "COMPLETED.json"))).write_text(json.dumps({"status": "complete", "kind": task["kind"], "method": task["method"], "device": device}) + "\n", encoding="utf-8")
-                    with state_lock:
-                        if task["kind"] == "probe":
-                            for child in dependents[task["probe_root"]]:
-                                enqueue(child)
-                        else:
-                            completed.extend(rows)
-                            dataset = task["dataset_name"]
-                            dataset_rows[dataset].extend(rows)
-                            dataset_counts[dataset] += 1
-                            if dataset_counts[dataset] == len(dataset_tasks[dataset]):
-                                post_futures.append((dataset, post_executor.submit(postprocess_dataset, dataset, list(dataset_rows[dataset]))))
-                    bar.set_description_str(f"{progress_identity} | complete")
-                    tqdm.write(f"[DONE] {identity}", file=sys.stdout)
-                except Exception as error:
-                    if not stopping.is_set():
-                        failure = {"task_root": str(root), "kind": task["kind"], "method": task["method"], "device": device, "error": str(error)}
+    with OverallProgress(total_work, desc="Overall", unit="tasks", file=sys.stdout, log_file=sys.stdout) as overall:
+        def device_loop(device: str, position: int) -> None:
+            nonlocal remaining
+            with tqdm(total=0, desc=f"{device} | waiting", position=position, unit="sample",
+                      leave=(position == 0),
+                      file=sys.stdout, dynamic_ncols=True, mininterval=0.5, disable=not sys.stdout.isatty()) as bar:
+                while not stopping.is_set():
+                    try:
+                        _, _, task = pending.get(timeout=0.2)
+                    except Empty:
                         with state_lock:
-                            failures.append(failure)
+                            if remaining == 0:
+                                break
+                        continue
+                    root = Path(task["task_root"])
+                    payload = {**task, "device_name": device,
+                               "runtime_device_name": "cuda:0" if torch.device(device).type == "cuda" else device}
+                    identity = f"{device} | {task['model_name']} | {task['dataset_name']} | {task['method']} | seed={task['seed']}"
+                    if task["kind"] == "method":
+                        identity += f" | lr={task['learning_rate']:g}"
+                    progress_identity = f"{device} | {task['dataset_name']} | {task['method']}"
+                    process = None
+                    task_stage = "compute"
+                    overall.start_subtask()
+                    overall_recorded = False
+                    try:
+                        root.mkdir(parents=True, exist_ok=True)
+                        config = artifact_path(root / "task_launch_config.json")
+                        writable(config).write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        tqdm.write(f"[START] {identity}", file=sys.stdout)
+                        bar.reset(total=0)
+                        bar.set_description_str(f"{progress_identity} | starting")
+                        environment = task_environment(device)
+                        environment["PYTHONUNBUFFERED"] = "1"
+                        with process_lock:
+                            if stopping.is_set():
+                                break
+                            process = subprocess.Popen(
+                                [sys.executable, "-u", str(script), "--task-config", str(config)],
+                                env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1,
+                            )
+                            active[device] = process
+                        stage = None
+                        with (writable(artifact_path(root / "worker.log"))).open("w", encoding="utf-8", buffering=1) as log:
+                            assert process.stdout is not None
+                            with process.stdout:
+                                for line in process.stdout:
+                                    log.write(line)
+                                    if line.startswith(PROGRESS_PREFIX):
+                                        event = json.loads(line[len(PROGRESS_PREFIX):])
+                                        if event["stage"] != stage:
+                                            stage = event["stage"]
+                                            bar.reset(total=event["total"])
+                                            bar.set_description_str(f"{progress_identity} | {stage}")
+                                            if not sys.stdout.isatty():
+                                                tqdm.write(f"[{progress_identity}] {stage}", file=sys.stdout)
+                                        bar.update(event["completed"] - bar.n)
+                                        if event["total"] and event["completed"] == event["total"]:
+                                            bar.refresh()
+                                    else:
+                                        tqdm.write(f"[{progress_identity}] {line.rstrip()}", file=sys.stdout)
+                        returncode = process.wait()
+                        if returncode:
+                            raise RuntimeError(f"worker exited with code {returncode}; see {artifact_path(root / 'worker.log')}")
+                        rows = []
+                        if task["kind"] == "method":
+                            rows = json.loads((artifact_path(root / "target_summary.json")).read_text(encoding="utf-8"))
+                            expected = (task["model_name"], task["dataset_name"], task["seed"], task["learning_rate"], task["method"])
+                            if not rows or any((row["model"], row["dataset"], row["seed"], row["learning_rate"], row["method"]) != expected for row in rows):
+                                raise RuntimeError("Worker results do not match their assigned task")
+                        elif not (artifact_path(root / "probe_state.pt")).is_file():
+                            raise RuntimeError("Probe worker did not save probe_state.pt")
+                        if task["kind"] == "method":
+                            task_stage = "postprocess"
+                            persist_task_outputs(args, root, rows)
+                        else:
+                            (writable(artifact_path(root / "COMPLETED.json"))).write_text(json.dumps({"status": "complete", "kind": task["kind"], "method": task["method"], "device": device}) + "\n", encoding="utf-8")
+                        with state_lock:
                             if task["kind"] == "probe":
                                 for child in dependents[task["probe_root"]]:
-                                    child_root = Path(child["task_root"])
-                                    child_root.mkdir(parents=True, exist_ok=True)
-                                    (writable(artifact_path(child_root / "SKIPPED.json"))).write_text(json.dumps({"reason": "shared probe failed", "probe_root": task["probe_root"]}) + "\n", encoding="utf-8")
-                                remaining -= len(dependents[task["probe_root"]])
-                        marker = "COMPUTE_FAILED.json" if task_stage == "compute" else "POSTPROCESS_FAILED.json"
-                        (writable(artifact_path(root / marker))).write_text(json.dumps({**failure, "stage": task_stage}, indent=2) + "\n", encoding="utf-8")
-                        tqdm.write(f"[FAIL] {identity}: {error}", file=sys.stdout)
-                finally:
-                    if process is not None and process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
-                    with process_lock:
-                        active.pop(device, None)
-                    with state_lock:
-                        remaining -= 1
-        return None
+                                    enqueue(child)
+                            else:
+                                completed.extend(rows)
+                                dataset = task["dataset_name"]
+                                dataset_rows[dataset].extend(rows)
+                                dataset_counts[dataset] += 1
+                                if dataset_counts[dataset] == len(dataset_tasks[dataset]):
+                                    post_futures.append((dataset, post_executor.submit(postprocess_dataset, dataset, list(dataset_rows[dataset]))))
+                        bar.set_description_str(f"{progress_identity} | complete")
+                        tqdm.write(f"[DONE] {identity}", file=sys.stdout)
+                        overall.advance(1, finish_active=1)
+                        overall_recorded = True
+                    except Exception as error:
+                        if not stopping.is_set():
+                            failure = {"task_root": str(root), "kind": task["kind"], "method": task["method"], "device": device, "error": str(error)}
+                            skipped_count = 0
+                            with state_lock:
+                                failures.append(failure)
+                                if task["kind"] == "probe":
+                                    for child in dependents[task["probe_root"]]:
+                                        child_root = Path(child["task_root"])
+                                        child_root.mkdir(parents=True, exist_ok=True)
+                                        (writable(artifact_path(child_root / "SKIPPED.json"))).write_text(json.dumps({"reason": "shared probe failed", "probe_root": task["probe_root"]}) + "\n", encoding="utf-8")
+                                    skipped_count = len(dependents[task["probe_root"]])
+                                    remaining -= skipped_count
+                            marker = "COMPUTE_FAILED.json" if task_stage == "compute" else "POSTPROCESS_FAILED.json"
+                            (writable(artifact_path(root / marker))).write_text(json.dumps({**failure, "stage": task_stage}, indent=2) + "\n", encoding="utf-8")
+                            tqdm.write(f"[FAIL] {identity}: {error}", file=sys.stdout)
+                            overall.advance(1 + skipped_count, ok=0, failed=1, skipped=skipped_count, finish_active=1)
+                            overall_recorded = True
+                    finally:
+                        if not overall_recorded:
+                            overall.finish_subtask()
+                        if process is not None and process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                        with process_lock:
+                            active.pop(device, None)
+                        with state_lock:
+                            remaining -= 1
+            return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as post_executor:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as executor:
-            futures = [executor.submit(device_loop, device, index) for index, device in enumerate(devices)]
-            try:
-                for future in concurrent.futures.as_completed(futures):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as post_executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as executor:
+                futures = [executor.submit(device_loop, device, overall.child_position(index)) for index, device in enumerate(devices)]
+                try:
+                    for future in concurrent.futures.as_completed(futures):
+                        future.result()
+                except BaseException:
+                    stopping.set()
+                    with process_lock:
+                        for process in active.values():
+                            process.terminate()
+                    raise
+            for dataset, future in post_futures:
+                try:
                     future.result()
-            except BaseException:
-                stopping.set()
-                with process_lock:
-                    for process in active.values():
-                        process.terminate()
-                raise
-        for dataset, future in post_futures:
-            try:
-                future.result()
-            except Exception as error:
-                failures.append({"dataset": dataset, "kind": "postprocess", "error": str(error)})
-                tqdm.write(f"[FAIL] {dataset} statistics/plots: {error}", file=sys.stdout)
+                except Exception as error:
+                    failures.append({"dataset": dataset, "kind": "postprocess", "error": str(error)})
+                    tqdm.write(f"[FAIL] {dataset} statistics/plots: {error}", file=sys.stdout)
     for dataset, required in dataset_tasks.items():
         if dataset_counts[dataset] < len(required):
             root = args.output_root / "summary" / "by_dataset" / dataset

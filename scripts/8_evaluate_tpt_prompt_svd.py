@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -378,7 +379,7 @@ def evaluate_task(serialized: dict, model_name: str, dataset_name: str,
                           for prefix in ("zero_shot", "tpt") for k in range(1, top_k + 1)}
         started = time.perf_counter()
         progress = tqdm(loader, desc=f"{device} / SVD / {model_name} / {dataset_name} / seed={seed}",
-                        unit="image", position=position, disable=not sys.stderr.isatty())
+                        unit="image", position=position, leave=(position == 0), disable=not sys.stderr.isatty())
         with (writable(artifact_path(task_root / "sample_spectra.jsonl"))).open("w", encoding="utf-8", buffering=1) as stream, \
                 (writable(artifact_path(task_root / "sample_spectra.csv"))).open("w", encoding="utf-8", newline="", buffering=1) as csv_stream, \
                 (writable(artifact_path(task_root / "sample_predictions.csv"))).open("w", encoding="utf-8", newline="", buffering=1) as prediction_stream:
@@ -505,39 +506,51 @@ def main(argv=None):
     context = multiprocessing.get_context("spawn")
     lock = context.RLock()
     try:
+        total_subtasks = len(args.seeds) * len(jobs)
         with writable(log_path).open("w", encoding="utf-8", buffering=1) as log:
             log.write(json.dumps(resolved) + "\n")
             print(f"[INFO] run directory: {root}", flush=True)
-            for seed_index, seed in enumerate(args.seeds):
-                print(f"[INFO] Seed {seed} ({seed_index + 1}/{len(args.seeds)})", flush=True)
-                seed_root = root / "summary" / "by_seed" / f"seed_{seed}"
-                seed_results = []
-                with ExitStack() as stack:
-                    executors = [stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=context,
-                        initializer=initialize_progress_lock, initargs=(lock,)))
-                        for _ in args.devices[:len(jobs)]]
-                    futures = []
-                    for index, (model, dataset) in enumerate(jobs):
-                        position = index % len(executors)
-                        device = args.devices[position]
-                        log.write(f"seed={seed} model={model} dataset={dataset} device={device}\n")
-                        futures.append(executors[position].submit(evaluate_task, resolved, model, dataset, seed, device, position))
-                    for future in as_completed(futures):
-                        result = future.result()
-                        seed_results.append(result)
-                        results.append(result)
-                        write_table(seed_root, "results", seed_results)
-                        write_table(seed_root, "accuracy_results", accuracy_rows(seed_results))
-                        print(f"[SUCCESS] seed={seed} {result['model']}/{result['dataset']}: {result['samples']} spectra pairs; "
-                              f"Top-1 {result['zero_shot_top1_accuracy_percent']:.4f}% -> {result['tpt_top1_accuracy_percent']:.4f}%", flush=True)
-                summary = root / "summary" / "by_seed" / f"seed_{seed}"
-                write_table(summary, "results", seed_results)
-                write_table(summary, "accuracy_results", accuracy_rows(seed_results))
-                write_table(summary, "average_accuracy_results", aggregate_accuracy(seed_results, [seed]))
-                write_table(summary, "mean_spectrum", [row for result in seed_results for row in mean_rows(result)])
-                if generate_plots:
-                    generate_plots(args.plot["config"], summary)
-                atomic_write_json(artifact_path(summary / "COMPLETED.json"), {"seed": seed, "tasks": len(seed_results)})
+            with OverallProgress(total_subtasks, desc="Overall", unit="tasks", lock=lock) as overall:
+                for seed_index, seed in enumerate(args.seeds):
+                    overall.write(f"[INFO] Seed {seed} ({seed_index + 1}/{len(args.seeds)})")
+                    seed_root = root / "summary" / "by_seed" / f"seed_{seed}"
+                    seed_results = []
+                    with ExitStack() as stack:
+                        executors = [stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=context,
+                            initializer=initialize_progress_lock, initargs=(lock,)))
+                            for _ in args.devices[:len(jobs)]]
+                        futures = []
+                        for index, (model, dataset) in enumerate(jobs):
+                            position = index % len(executors)
+                            device = args.devices[position]
+                            log.write(f"seed={seed} model={model} dataset={dataset} device={device}\n")
+                            futures.append(executors[position].submit(
+                                evaluate_task, resolved, model, dataset, seed, device,
+                                overall.child_position(position),
+                            ))
+                        for future in as_completed(futures):
+                            try:
+                                result = future.result()
+                            except BaseException:
+                                overall.advance(1, failed=1)
+                                raise
+                            seed_results.append(result)
+                            results.append(result)
+                            write_table(seed_root, "results", seed_results)
+                            write_table(seed_root, "accuracy_results", accuracy_rows(seed_results))
+                            overall.write(
+                                f"[SUCCESS] seed={seed} {result['model']}/{result['dataset']}: {result['samples']} spectra pairs; "
+                                f"Top-1 {result['zero_shot_top1_accuracy_percent']:.4f}% -> {result['tpt_top1_accuracy_percent']:.4f}%"
+                            )
+                            overall.advance(1)
+                    summary = root / "summary" / "by_seed" / f"seed_{seed}"
+                    write_table(summary, "results", seed_results)
+                    write_table(summary, "accuracy_results", accuracy_rows(seed_results))
+                    write_table(summary, "average_accuracy_results", aggregate_accuracy(seed_results, [seed]))
+                    write_table(summary, "mean_spectrum", [row for result in seed_results for row in mean_rows(result)])
+                    if generate_plots:
+                        generate_plots(args.plot["config"], summary)
+                    atomic_write_json(artifact_path(summary / "COMPLETED.json"), {"seed": seed, "tasks": len(seed_results)})
             summary = root / "summary"
             write_table(summary, "results", results)
             write_table(summary, "accuracy_results", accuracy_rows(results))

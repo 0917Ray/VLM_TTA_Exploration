@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts, read_artifact
 
 
@@ -15,8 +16,10 @@ import math
 from pathlib import Path
 import shutil
 import statistics
+import sys
 import tarfile
 
+from tqdm import tqdm
 import yaml
 
 evaluation = importlib.import_module('12_evaluate_delta_energy_and_entropy')
@@ -55,6 +58,9 @@ def update_plot_config(path):
     shared.atomic_write_text(path, text + '\n')
 
 
+_NESTED_REBUILD = False
+
+
 def rebuild_run(run, *, identity_fields=(), summary_writer=None):
     config_path = read_artifact(run / 'resolved_config.yaml')
     config = yaml.safe_load(config_path.read_text())
@@ -68,52 +74,76 @@ def rebuild_run(run, *, identity_fields=(), summary_writer=None):
     all_rows, seed_rows, audit = [], {}, []
     figures = []
     expected_rows = 0
-    for task_file in task_files:
-        task = artifact_scope(task_file.parent)
-        spec = json.loads(task_file.read_text())
-        metrics = spec['args'].get('metrics', config.get('metrics', ['energy']))
-        expected_rows += 24 * len(metrics)
-        basename = 'sample_metrics'
-        if not any(read_artifact(task / (basename + ext)).is_file() for ext in ('.json', '.jsonl')):
-            basename = 'sample_energy'  # Explicit compatibility with saved Energy-only experiments.
-        source = read_artifact(task / (basename + '.json'))
-        jsonl = read_artifact(task / (basename + '.jsonl'))
-        if not source.is_file() and not jsonl.is_file():
-            continue
-        records = json.loads(source.read_text()) if source.is_file() else [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
-        if not records:
-            continue
-        correct_records(records, legacy_positive_ec, metrics)
-        if source.is_file():
-            shared.atomic_write_json(source, records)
-            flat = [{**{k: v for k, v in r.items() if k not in ('zero_shot', 'tpt')},
-                     **{f'{stage}_{k}': v for stage in ('zero_shot', 'tpt') for k, v in r[stage].items()}}
-                    for r in records]
-            shared.write_csv(source.with_suffix('.csv'), flat)
-        if jsonl.is_file():
-            shared.atomic_write_text(jsonl, ''.join(json.dumps(r, ensure_ascii=False, allow_nan=False) + '\n' for r in records))
-        if 'energy' in metrics:
-            spec['energy_definition'] = evaluation.DEFINITION
-        if 'entropy' in metrics:
-            spec['entropy_definition'] = evaluation.ENTROPY_DEFINITION
-        shared.atomic_write_json(task_file, spec)
-        completed = read_artifact(task / 'COMPLETED.json').is_file()
-        if completed:
-            identity = {k: spec[k] for k in ('model', 'dataset', 'seed', 'learning_rate')}
-            identity.update(tau=spec['args']['tau'], n=spec['args']['n'])
-            identity.update({key: spec[key] for key in identity_fields})
-            rows = [{**identity, **row} for row in evaluation.summarize(records, metrics)]
-            evaluation.write_tables(task, 'results', rows)
-            seed_rows.setdefault(spec['seed'], []).extend(rows)
-            all_rows.extend(rows)
-            plot_config = artifact_path(task / 'plots/plot_config.json')
-            if plot_config.is_file():
-                update_plot_config(plot_config)
-                shutil.copy2(artifact_path(task / 'results.csv'), artifact_path(artifact_scope(plot_config.parent) / 'chart_data.csv'))
-                shutil.copy2(Path(plots.__file__), plot_config.parent / 'plot_delta_energy_and_entropy.py')
-                figures.extend(plots.generate_plots(plot_config))
-        audit.append({'task': str(task), 'samples': len(records), 'completed': completed,
-                      'metrics': metrics, 'delta_definitions': {m: 'E1 - E0' if m == 'energy' else 'H1 - H0' for m in metrics}})
+    if _NESTED_REBUILD:
+        task_progress = tqdm(
+            task_files,
+            desc=f"Rebuild {run.name}",
+            unit="task",
+            position=1,
+            leave=False,
+            disable=not (sys.stderr.isatty() and len(task_files) > 1),
+        )
+        task_overall = None
+    else:
+        task_progress = task_files
+        task_overall = OverallProgress(len(task_files), desc=f"Rebuild {run.name}", unit="tasks")
+        task_overall.__enter__()
+    try:
+        for task_file in task_progress:
+            if task_overall is not None:
+                task_overall.start_subtask()
+            try:
+                task = artifact_scope(task_file.parent)
+                spec = json.loads(task_file.read_text())
+                metrics = spec['args'].get('metrics', config.get('metrics', ['energy']))
+                expected_rows += 24 * len(metrics)
+                basename = 'sample_metrics'
+                if not any(read_artifact(task / (basename + ext)).is_file() for ext in ('.json', '.jsonl')):
+                    basename = 'sample_energy'  # Explicit compatibility with saved Energy-only experiments.
+                source = read_artifact(task / (basename + '.json'))
+                jsonl = read_artifact(task / (basename + '.jsonl'))
+                if not source.is_file() and not jsonl.is_file():
+                    continue
+                records = json.loads(source.read_text()) if source.is_file() else [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
+                if not records:
+                    continue
+                correct_records(records, legacy_positive_ec, metrics)
+                if source.is_file():
+                    shared.atomic_write_json(source, records)
+                    flat = [{**{k: v for k, v in r.items() if k not in ('zero_shot', 'tpt')},
+                             **{f'{stage}_{k}': v for stage in ('zero_shot', 'tpt') for k, v in r[stage].items()}}
+                            for r in records]
+                    shared.write_csv(source.with_suffix('.csv'), flat)
+                if jsonl.is_file():
+                    shared.atomic_write_text(jsonl, ''.join(json.dumps(r, ensure_ascii=False, allow_nan=False) + '\n' for r in records))
+                if 'energy' in metrics:
+                    spec['energy_definition'] = evaluation.DEFINITION
+                if 'entropy' in metrics:
+                    spec['entropy_definition'] = evaluation.ENTROPY_DEFINITION
+                shared.atomic_write_json(task_file, spec)
+                completed = read_artifact(task / 'COMPLETED.json').is_file()
+                if completed:
+                    identity = {k: spec[k] for k in ('model', 'dataset', 'seed', 'learning_rate')}
+                    identity.update(tau=spec['args']['tau'], n=spec['args']['n'])
+                    identity.update({key: spec[key] for key in identity_fields})
+                    rows = [{**identity, **row} for row in evaluation.summarize(records, metrics)]
+                    evaluation.write_tables(task, 'results', rows)
+                    seed_rows.setdefault(spec['seed'], []).extend(rows)
+                    all_rows.extend(rows)
+                    plot_config = artifact_path(task / 'plots/plot_config.json')
+                    if plot_config.is_file():
+                        update_plot_config(plot_config)
+                        shutil.copy2(artifact_path(task / 'results.csv'), artifact_path(artifact_scope(plot_config.parent) / 'chart_data.csv'))
+                        shutil.copy2(Path(plots.__file__), plot_config.parent / 'plot_delta_energy_and_entropy.py')
+                        figures.extend(plots.generate_plots(plot_config))
+                audit.append({'task': str(task), 'samples': len(records), 'completed': completed,
+                              'metrics': metrics, 'delta_definitions': {m: 'E1 - E0' if m == 'energy' else 'H1 - H0' for m in metrics}})
+            finally:
+                if task_overall is not None:
+                    task_overall.advance(1, finish_active=1)
+    finally:
+        if task_overall is not None:
+            task_overall.close()
     complete = read_artifact(run / 'COMPLETED.json').is_file()
     if complete:
         if len(seed_rows) != len(config['seeds']) or len(all_rows) != expected_rows:
@@ -159,13 +189,26 @@ def main(*, rebuilder=None, backup_root=None):
             parser.error(f'Missing resolved_config.yaml in {run}')
     backup = args.backup_root.resolve() / ('run_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f')) / 'metadata/backups'
     backup.mkdir(parents=True)
-    for index, run in enumerate(runs):
-        archive = backup / f'{index:02d}_{run.name}.tar.gz'
-        with tarfile.open(archive, 'w:gz') as stream:
-            stream.add(run, arcname=run.name)
-        print(f'[INFO] Backup: {archive}', flush=True)
-        report = (rebuilder or rebuild_run)(run)
-        print(f"[SUCCESS] {run}: {len(report['tasks'])} tasks, {report['figure_files']} figures ({report['status']})", flush=True)
+    global _NESTED_REBUILD
+    with OverallProgress(len(runs), desc="Overall rebuild", unit="runs") as overall:
+        prev_nested = _NESTED_REBUILD
+        _NESTED_REBUILD = overall.active
+        try:
+            for index, run in enumerate(runs):
+                overall.start_subtask()
+                archive = backup / f'{index:02d}_{run.name}.tar.gz'
+                try:
+                    with tarfile.open(archive, 'w:gz') as stream:
+                        stream.add(run, arcname=run.name)
+                    overall.write(f'[INFO] Backup: {archive}')
+                    report = (rebuilder or rebuild_run)(run)
+                except BaseException:
+                    overall.advance(1, failed=1, finish_active=1)
+                    raise
+                overall.write(f"[SUCCESS] {run}: {len(report['tasks'])} tasks, {report['figure_files']} figures ({report['status']})")
+                overall.advance(1, finish_active=1)
+        finally:
+            _NESTED_REBUILD = prev_nested
 
 
 if __name__ == '__main__':

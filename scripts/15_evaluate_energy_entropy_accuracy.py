@@ -31,6 +31,7 @@ import yaml
 
 from artifact_paths import artifact_path, writable
 from output_summaries import export_rows
+from overall_progress import OverallProgress
 from task_outputs import complete_task_outputs
 
 base = importlib.import_module('12_evaluate_delta_energy_and_entropy')
@@ -604,7 +605,7 @@ def run_worker_process(config_path: Path, device: str, position: int, *, entrypo
         total=None,
         desc=short_desc,
         position=position,
-        leave=True,
+        leave=(position == 0),
         unit='image',
         dynamic_ncols=True,
         smoothing=0,
@@ -929,81 +930,86 @@ def run_tasks(args: argparse.Namespace, specs: list[dict], *, task_runner=None, 
     stop, lock = Event(), Lock()
     results, completed_task_rows, completed_bin_rows = [], [], []
 
-    def consume(device: str, position: int) -> None:
-        while not stop.is_set():
-            with base.gpu_lease(device, stop) as acquired:
-                if not acquired or stop.is_set():
-                    return
-                try:
-                    spec = queue.get_nowait()
-                except Empty:
-                    return
-                root = Path(spec['task_root'])
-                root.mkdir(parents=True, exist_ok=False)
-                spec.update(
-                    device=device,
-                    runtime_device='cuda:0' if device.startswith('cuda') else 'cpu',
-                )
-                config_path = artifact_path(root / 'task_config.json')
-                shared.atomic_write_json(config_path, spec)
-                msg = (
-                    f"{device}: {spec['dataset']} {spec['model']} "
-                    f"bin_size={spec['bin_size']:g} seed={spec['seed']}"
-                )
-                print(f'[INFO] {msg}', flush=True)
-                if logger is not None:
-                    logger.info('Dispatching %s -> %s', msg, root)
-                try:
-                    runner(config_path, device, position, entrypoint=Path(__file__).resolve())
-                    if not artifact_path(root / 'COMPLETED.json').is_file():
-                        raise RuntimeError(f'Task completion marker missing: {root}')
-                    result = json.loads(artifact_path(root / 'task_result.json').read_text(encoding='utf-8'))
-                    t_rows = json.loads((root / 'metrics' / 'results.json').read_text(encoding='utf-8'))
-                    b_rows = json.loads((root / 'metrics' / 'bin_results.json').read_text(encoding='utf-8'))
-                    with lock:
-                        results.append(result)
-                        completed_task_rows.extend(t_rows)
-                        completed_bin_rows.extend(b_rows)
-                        write_incremental_dataset_summaries(
-                            args.output_root, completed_task_rows, completed_bin_rows
-                        )
-                        shared.atomic_write_json(artifact_path(args.output_root / 'task_results.json'), results)
-                        shared.atomic_write_json(
-                            artifact_path(args.output_root / 'RUN_STATUS.json'),
-                            {
-                                'status': 'running',
-                                'expected_tasks': len(specs),
-                                'completed_tasks': len(results),
-                            },
-                        )
-                        summary_line = (
-                            f"[SUCCESS] {len(results)}/{len(specs)} | {device} | "
-                            f"{spec['dataset']} {spec['model']} bin={spec['bin_size']:g} | "
-                            f"Top-1={result['zero_shot_top1_percent']:.2f}% ({result['correct']}/{result['samples']})"
-                        )
-                        print(summary_line, flush=True)
-                        if logger is not None:
-                            logger.info(summary_line)
-                except BaseException as error:
-                    stop.set()
-                    fail_payload = {
-                        'error': str(error),
-                        'worker_log': str(artifact_path(root / 'worker.log')),
-                    }
-                    shared.atomic_write_json(artifact_path(root / 'FAILED.json'), fail_payload)
-                    print(f'[FAIL] {device} | {root}: {error}', flush=True)
+    with OverallProgress(len(specs), desc="Overall", unit="tasks") as overall:
+        def consume(device: str, position: int) -> None:
+            child_pos = overall.child_position(position)
+            while not stop.is_set():
+                with base.gpu_lease(device, stop) as acquired:
+                    if not acquired or stop.is_set():
+                        return
+                    try:
+                        spec = queue.get_nowait()
+                    except Empty:
+                        return
+                    root = Path(spec['task_root'])
+                    root.mkdir(parents=True, exist_ok=False)
+                    spec.update(
+                        device=device,
+                        runtime_device='cuda:0' if device.startswith('cuda') else 'cpu',
+                    )
+                    config_path = artifact_path(root / 'task_config.json')
+                    shared.atomic_write_json(config_path, spec)
+                    msg = (
+                        f"{device}: {spec['dataset']} {spec['model']} "
+                        f"bin_size={spec['bin_size']:g} seed={spec['seed']}"
+                    )
+                    overall.start_subtask()
+                    overall.write(f'[INFO] {msg}')
                     if logger is not None:
-                        logger.exception('Task failed at %s', root)
-                    raise
+                        logger.info('Dispatching %s -> %s', msg, root)
+                    try:
+                        runner(config_path, device, child_pos, entrypoint=Path(__file__).resolve())
+                        if not artifact_path(root / 'COMPLETED.json').is_file():
+                            raise RuntimeError(f'Task completion marker missing: {root}')
+                        result = json.loads(artifact_path(root / 'task_result.json').read_text(encoding='utf-8'))
+                        t_rows = json.loads((root / 'metrics' / 'results.json').read_text(encoding='utf-8'))
+                        b_rows = json.loads((root / 'metrics' / 'bin_results.json').read_text(encoding='utf-8'))
+                        with lock:
+                            results.append(result)
+                            completed_task_rows.extend(t_rows)
+                            completed_bin_rows.extend(b_rows)
+                            write_incremental_dataset_summaries(
+                                args.output_root, completed_task_rows, completed_bin_rows
+                            )
+                            shared.atomic_write_json(artifact_path(args.output_root / 'task_results.json'), results)
+                            shared.atomic_write_json(
+                                artifact_path(args.output_root / 'RUN_STATUS.json'),
+                                {
+                                    'status': 'running',
+                                    'expected_tasks': len(specs),
+                                    'completed_tasks': len(results),
+                                },
+                            )
+                            summary_line = (
+                                f"[SUCCESS] {len(results)}/{len(specs)} | {device} | "
+                                f"{spec['dataset']} {spec['model']} bin={spec['bin_size']:g} | "
+                                f"Top-1={result['zero_shot_top1_percent']:.2f}% ({result['correct']}/{result['samples']})"
+                            )
+                            overall.write(summary_line)
+                            if logger is not None:
+                                logger.info(summary_line)
+                        overall.advance(1, finish_active=1)
+                    except BaseException as error:
+                        stop.set()
+                        fail_payload = {
+                            'error': str(error),
+                            'worker_log': str(artifact_path(root / 'worker.log')),
+                        }
+                        shared.atomic_write_json(artifact_path(root / 'FAILED.json'), fail_payload)
+                        overall.write(f'[FAIL] {device} | {root}: {error}')
+                        if logger is not None:
+                            logger.exception('Task failed at %s', root)
+                        overall.advance(1, failed=1, finish_active=1)
+                        raise
 
-    try:
-        with ThreadPoolExecutor(max_workers=len(args.devices)) as executor:
-            futures = [executor.submit(consume, dev, pos) for pos, dev in enumerate(args.devices)]
-            for future in as_completed(futures):
-                future.result()
-    except BaseException:
-        stop.set()
-        raise
+        try:
+            with ThreadPoolExecutor(max_workers=len(args.devices)) as executor:
+                futures = [executor.submit(consume, dev, pos) for pos, dev in enumerate(args.devices)]
+                for future in as_completed(futures):
+                    future.result()
+        except BaseException:
+            stop.set()
+            raise
 
     if len(results) != len(specs):
         raise RuntimeError(f'Only {len(results)}/{len(specs)} tasks completed')

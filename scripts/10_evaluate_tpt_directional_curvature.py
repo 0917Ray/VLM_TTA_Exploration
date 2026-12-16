@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -164,7 +165,7 @@ def run_task_process(config_path: Path, device: str, position: int, *, entrypoin
     command = [sys.executable, "-u", str(entrypoint or Path(__file__).resolve()), "--task-config", str(config_path)]
     cols = shutil.get_terminal_size((120, 20)).columns
     bar = tqdm(total=None, desc=compact_bar_description(spec, device, "loading", max(16, cols - 60)),
-               position=position, leave=True, unit="image", dynamic_ncols=True, smoothing=0,
+               position=position, leave=(position == 0), unit="image", dynamic_ncols=True, smoothing=0,
                disable=not interactive, bar_format=PROGRESS_FORMAT)
     last_console = time.monotonic()
     try:
@@ -693,57 +694,58 @@ def run_jobs(args, *, task_runner=None, plot_runner=None) -> list[dict]:
     for combination in product(args.models, args.datasets, args.learning_rates, args.selection_settings):
         combinations.put(combination)
     serialized = json_ready(vars(args))
+    total_tasks = combinations.qsize() * len(args.seeds)
 
-    def run_device(position, device):
-        results, failures = [], []
-        while True:
-            try:
-                model, dataset, rate, selection = combinations.get_nowait()
-            except Empty:
-                return results, failures
-            # Seeds of one combination run in configured order on the same GPU.
-            for seed in args.seeds:
-                task_root = args.output_root / task_slug(model, dataset, rate, selection["selection_key"]) / f"seed_{seed}"
-                task_root.mkdir(parents=True, exist_ok=False)
-                spec = {"args": serialized, "model": model, "dataset": dataset,
-                        "learning_rate": rate, "seed": seed, "device": device,
-                        "selection": selection,
-                        "runtime_device": "cuda:0" if torch.device(device).type == "cuda" else device,
-                        "task_root": str(task_root)}
-                path = artifact_path(task_root / "task_config.json")
-                atomic_write_json(path, spec)
-                tqdm.write(f"[INFO] {device}: seed={seed} {model} {dataset} lr={rate:g} {selection['selection_key']}")
-                sys.stdout.flush()
-                stage = "computing"
+    with OverallProgress(total_tasks, desc="Overall", unit="tasks") as overall:
+        def run_device(position, device):
+            results, failures = [], []
+            child_pos = overall.child_position(position)
+            while True:
                 try:
-                    task_runner(path, device, position)
-                    results.append(json.loads((artifact_path(task_root / "task_result.json")).read_text(encoding="utf-8")))
-                    tqdm.write(f"[SUCCESS] {device} released; {task_root}")
-                    sys.stdout.flush()
-                    if args.plot["enabled"]:
-                        stage = "plotting"
-                        tqdm.write(f"[INFO] plotting completed task: {task_root}")
-                        sys.stdout.flush()
-                        plot_runner(task_root, args.plot["config"])
-                        tqdm.write(f"[SUCCESS] task figures ready: {task_root / 'plots'}")
-                        sys.stdout.flush()
-                except Exception as error:
-                    failure = {"task_root": str(task_root), "error": str(error), "seed": seed, "stage": stage}
-                    marker = "PLOTS_FAILED.json" if stage == "plotting" else "FAILED.json"
-                    atomic_write_json(artifact_path(task_root / marker), failure)
-                    failures.append(failure)
-                    log_name = "plots.log" if stage == "plotting" else "worker.log"
-                    tqdm.write(f"[FAIL] {stage} {task_root}; see {log_name}: {error}")
-                    sys.stdout.flush()
+                    model, dataset, rate, selection = combinations.get_nowait()
+                except Empty:
+                    return results, failures
+                # Seeds of one combination run in configured order on the same GPU.
+                for seed in args.seeds:
+                    task_root = args.output_root / task_slug(model, dataset, rate, selection["selection_key"]) / f"seed_{seed}"
+                    task_root.mkdir(parents=True, exist_ok=False)
+                    spec = {"args": serialized, "model": model, "dataset": dataset,
+                            "learning_rate": rate, "seed": seed, "device": device,
+                            "selection": selection,
+                            "runtime_device": "cuda:0" if torch.device(device).type == "cuda" else device,
+                            "task_root": str(task_root)}
+                    path = artifact_path(task_root / "task_config.json")
+                    atomic_write_json(path, spec)
+                    overall.start_subtask()
+                    overall.write(f"[INFO] {device}: seed={seed} {model} {dataset} lr={rate:g} {selection['selection_key']}")
+                    stage = "computing"
+                    try:
+                        task_runner(path, device, child_pos)
+                        results.append(json.loads((artifact_path(task_root / "task_result.json")).read_text(encoding="utf-8")))
+                        overall.write(f"[SUCCESS] {device} released; {task_root}")
+                        if args.plot["enabled"]:
+                            stage = "plotting"
+                            overall.write(f"[INFO] plotting completed task: {task_root}")
+                            plot_runner(task_root, args.plot["config"])
+                            overall.write(f"[SUCCESS] task figures ready: {task_root / 'plots'}")
+                        overall.advance(1, finish_active=1)
+                    except Exception as error:
+                        failure = {"task_root": str(task_root), "error": str(error), "seed": seed, "stage": stage}
+                        marker = "PLOTS_FAILED.json" if stage == "plotting" else "FAILED.json"
+                        atomic_write_json(artifact_path(task_root / marker), failure)
+                        failures.append(failure)
+                        log_name = "plots.log" if stage == "plotting" else "worker.log"
+                        overall.write(f"[FAIL] {stage} {task_root}; see {log_name}: {error}")
+                        overall.advance(1, failed=1, finish_active=1)
 
-    results, failures = [], []
-    devices = args.devices[:min(len(args.devices), combinations.qsize())]
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        futures = [pool.submit(run_device, position, device) for position, device in enumerate(devices)]
-        for future in as_completed(futures):
-            completed, failed = future.result()
-            results.extend(completed)
-            failures.extend(failed)
+        results, failures = [], []
+        devices = args.devices[:min(len(args.devices), combinations.qsize())]
+        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+            futures = [pool.submit(run_device, position, device) for position, device in enumerate(devices)]
+            for future in as_completed(futures):
+                completed, failed = future.result()
+                results.extend(completed)
+                failures.extend(failed)
     if failures:
         atomic_write_json(artifact_path(args.output_root / "FAILED.json"), {"failures": failures, "completed_tasks": len(results)})
         raise RuntimeError(f"{len(failures)} tasks failed; completed and incremental results retained")

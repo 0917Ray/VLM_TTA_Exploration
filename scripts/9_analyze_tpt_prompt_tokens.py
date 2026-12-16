@@ -4,17 +4,20 @@
 from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
+from overall_progress import OverallProgress
 
 
 import argparse
 import csv
 import json
 import shutil
+import sys
 from contextlib import ExitStack
 from itertools import combinations
 from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 
 
 def cosine_matrix(vectors: np.ndarray) -> np.ndarray:
@@ -30,7 +33,7 @@ def scalar(value):
     return float(value) if np.isfinite(value) else None
 
 
-def export_tokens(task: Path) -> dict:
+def export_tokens(task: Path, *, progress_position: int | None = None) -> dict:
     """Read saved matrices in bounded chunks; never run a model or mutate its inputs."""
     task = Path(task)
     initial = np.load(artifact_path(task / "initial_context.npy"), allow_pickle=False)
@@ -69,7 +72,21 @@ def export_tokens(task: Path) -> dict:
                     "after_cosine", "update_cosine"])
             changes.writeheader()
             pair_writer.writeheader()
-            for start in range(0, sample_count, 256):
+            block_starts = range(0, sample_count, 256)
+            block_iter = (
+                tqdm(
+                    block_starts,
+                    total=len(block_starts),
+                    desc=f"tokens {task.name}",
+                    unit="chunk",
+                    position=progress_position,
+                    leave=(progress_position == 0),
+                    disable=not sys.stderr.isatty(),
+                )
+                if progress_position is not None
+                else block_starts
+            )
+            for start in block_iter:
                 block = np.asarray(adapted[start:start + 256], dtype=np.float64)
                 if not np.isfinite(block).all():
                     raise ValueError(f"Nonfinite adapted context near sample {start}")
@@ -141,11 +158,18 @@ def main(argv=None):
              sorted(artifact_scope(path.parent) for path in args.data_dir.rglob("adapted_contexts.npy")))
     if not tasks:
         raise FileNotFoundError(f"No adapted_contexts.npy under {args.data_dir}")
-    for task in tasks:
-        if not (artifact_path(task / "COMPUTE_COMPLETED.json")).is_file():
-            raise ValueError(f"Task is incomplete: {task}")
-        report = export_tokens(task)
-        print(f"[SUCCESS] {task / 'token_vectors'}: {report['samples']} samples, {report['tokens']} tokens")
+    with OverallProgress(len(tasks), desc="Overall", unit="tasks") as overall:
+        for task in tasks:
+            if not (artifact_path(task / "COMPUTE_COMPLETED.json")).is_file():
+                raise ValueError(f"Task is incomplete: {task}")
+            overall.start_subtask()
+            try:
+                report = export_tokens(task, progress_position=overall.child_position(0))
+            except BaseException:
+                overall.advance(1, failed=1, finish_active=1)
+                raise
+            overall.write(f"[SUCCESS] {task / 'token_vectors'}: {report['samples']} samples, {report['tokens']} tokens")
+            overall.advance(1, finish_active=1)
 
 
 if __name__ == "__main__":

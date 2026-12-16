@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -540,7 +541,9 @@ def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name
     records: list[dict[str, Any]] = []
     started = time.perf_counter()
     incremental = artifact_path(task_root / "sample_gradient_metrics.jsonl")
-    progress = tqdm(loader, desc=f"{device} / gradient alignment / lr={learning_rate:g} / seed={seed} / {dataset_name}", unit="image", position=position, leave=True, disable=not os.isatty(1))
+    total_samples = len(dataset)
+    print(PROGRESS_PREFIX + json.dumps({"completed": 0, "total": total_samples, "elapsed": 0.0}), flush=True)
+    progress = tqdm(loader, desc=f"{device} / gradient alignment / lr={learning_rate:g} / seed={seed} / {dataset_name}", unit="image", position=position, leave=(position == 0), disable=not sys.stderr.isatty())
     with writable(incremental).open("w", encoding="utf-8", buffering=1) as stream:
         for view_list, labels, sample_ids in progress:
             views = unpack_views_batch(view_list, device, gpu_augmenter=gpu_augmenter)
@@ -578,9 +581,16 @@ def evaluate_task(serialized_args: dict[str, Any], model_name: str, dataset_name
                 })
             records.append(record)
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-            progress.set_postfix(correct=f"{sum(row['initial_correct'] for row in records) / len(records):.3f}")
-            if len(records) % args.print_frequency == 0 or len(records) == len(dataset):
-                logger.info("progress %d/%d", len(records), len(dataset))
+            correct_ratio = sum(row["initial_correct"] for row in records) / len(records)
+            progress.set_postfix(correct=f"{correct_ratio:.3f}")
+            print(PROGRESS_PREFIX + json.dumps({
+                "completed": len(records),
+                "total": total_samples,
+                "elapsed": time.perf_counter() - started,
+                "correct": correct_ratio,
+            }), flush=True)
+            if len(records) % args.print_frequency == 0 or len(records) == total_samples:
+                logger.info("progress %d/%d", len(records), total_samples)
     if not records:
         raise RuntimeError("No samples were processed")
     atomic_write_json(artifact_path(task_root / "sample_gradient_metrics.json"), records)
@@ -717,13 +727,80 @@ def task_environment(device_name: str | None) -> dict[str, str]:
     return env
 
 
+PROGRESS_PREFIX = "[ALIGN_PROGRESS] "
+PROGRESS_FORMAT = "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} | Used {elapsed} | Left {remaining}{postfix}"
+
+
 def run_task_process(config_path: Path, device_name: str | None, postprocess: bool = False) -> None:
-    command = [sys.executable, str(Path(__file__).resolve()), "--task-config", str(config_path)]
+    command = [sys.executable, "-u", str(Path(__file__).resolve()), "--task-config", str(config_path)]
     if postprocess:
         command.append("--postprocess")
     log_path = artifact_path(artifact_scope(config_path.parent) / ("postprocess.log" if postprocess else "worker.log"))
-    with writable(log_path).open("w", encoding="utf-8") as stream:
-        subprocess.run(command, env=task_environment(device_name), stdout=stream, stderr=subprocess.STDOUT, check=True)
+    env = task_environment(device_name)
+    env["PYTHONUNBUFFERED"] = "1"
+    if postprocess:
+        with writable(log_path).open("w", encoding="utf-8") as stream:
+            subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        return
+    spec = json.loads(config_path.read_text(encoding="utf-8"))
+    position = int(spec.get("position", 0))
+    label = (
+        f"{spec.get('device_name', device_name)} {spec.get('dataset_name', '')} "
+        f"lr={spec.get('learning_rate', 0):g} s{spec.get('seed', '')}"
+    )
+    print_frequency = int(spec.get("args", {}).get("print_frequency", 100) or 100)
+    interactive = sys.stderr.isatty()
+    bar = tqdm(
+        total=None,
+        desc=label,
+        unit="image",
+        position=position,
+        leave=(position == 0),
+        dynamic_ncols=True,
+        smoothing=0,
+        disable=not interactive,
+        bar_format=PROGRESS_FORMAT,
+    )
+    last_console = time.monotonic()
+    try:
+        with writable(log_path).open("w", encoding="utf-8") as stream:
+            with subprocess.Popen(
+                command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            ) as proc:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    stream.write(line)
+                    stream.flush()
+                    if not line.startswith(PROGRESS_PREFIX):
+                        continue
+                    event = json.loads(line[len(PROGRESS_PREFIX):])
+                    total = int(event["total"])
+                    completed = int(event["completed"])
+                    elapsed = float(event.get("elapsed", 0.0))
+                    bar.total = total
+                    if "correct" in event:
+                        bar.set_postfix_str(f"correct={event['correct']:.3f}", refresh=False)
+                    if interactive:
+                        bar.start_t = bar._time() - elapsed
+                        delta = completed - bar.n
+                        if delta:
+                            bar.update(delta)
+                        else:
+                            bar.refresh()
+                    now = time.monotonic()
+                    if not interactive and (completed == total or (completed > 0 and completed % print_frequency == 0) or now - last_console >= 30):
+                        remaining = (elapsed * (total - completed) / completed) if completed > 0 else None
+                        used = tqdm.format_interval(elapsed)
+                        left = tqdm.format_interval(remaining) if remaining is not None else "?"
+                        extra = f" | correct={event['correct']:.3f}" if "correct" in event else ""
+                        tqdm.write(f"[INFO] {label} | {completed}/{total} images | Used {used} | Left {left}{extra}")
+                        sys.stdout.flush()
+                        last_console = now
+                code = proc.wait()
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+    finally:
+        bar.close()
 
 
 def run_jobs(args: argparse.Namespace, devices: list[str]) -> list[dict[str, Any]]:
@@ -733,70 +810,76 @@ def run_jobs(args: argparse.Namespace, devices: list[str]) -> list[dict[str, Any
         combinations.put(combination)
     postprocessing: Queue = Queue()
     serialized = json_ready(vars(args))
+    total_tasks = len(build_jobs(args))
 
-    def report_failure(task_root: Path, stage: str, error: Exception) -> str:
-        message = f"{task_root.name}: {stage}: {error}"
-        marker = "COMPUTE_FAILED.json" if stage == "compute" else "POSTPROCESS_FAILED.json"
-        atomic_write_json(artifact_path(task_root / marker), {"status": "failed", "stage": stage, "error": str(error)})
-        print(f"[FAIL] {message}; logs={task_root}", flush=True)
-        return message
+    with OverallProgress(total_tasks, desc="Overall", unit="tasks") as overall:
+        def report_failure(task_root: Path, stage: str, error: Exception) -> str:
+            message = f"{task_root.name}: {stage}: {error}"
+            marker = "COMPUTE_FAILED.json" if stage == "compute" else "POSTPROCESS_FAILED.json"
+            atomic_write_json(artifact_path(task_root / marker), {"status": "failed", "stage": stage, "error": str(error)})
+            overall.write(f"[FAIL] {message}; logs={task_root}")
+            return message
 
-    def postprocess(config_path: Path) -> str | None:
-        try:
-            run_task_process(config_path, None, postprocess=True)
-            print(f"[SUCCESS] task outputs ready: {artifact_scope(config_path.parent)}", flush=True)
-            return None
-        except Exception as error:
-            return report_failure(artifact_scope(config_path.parent), "postprocess", error)
-
-    def run_device(position: int, device: str, cpu_pool: ThreadPoolExecutor) -> tuple[list[dict[str, Any]], list[str]]:
-        results, failures = [], []
-        while True:
+        def postprocess(config_path: Path) -> str | None:
             try:
-                model_name, dataset_name, rate = combinations.get_nowait()
-            except Empty:
-                break
-            # All seeds of a combination stay sequential on the same device.
-            for seed in args.seeds:
-                seed_root = args.output_root / f"seed_{seed}"
-                task_root = task_seed_root(seed_root, task_slug(model_name, dataset_name, rate))
-                task_root.mkdir(parents=True, exist_ok=True)
-                config_path = artifact_path(task_root / "task_config.json")
-                atomic_write_json(config_path, {
-                    "args": serialized, "model_name": model_name, "dataset_name": dataset_name,
-                    "learning_rate": rate, "seed": seed, "device_name": device,
-                    "runtime_device_name": "cuda:0" if torch.device(device).type == "cuda" else device,
-                    "position": position, "seed_root": str(seed_root),
-                })
-                print(f"[INFO] start {device}: seed={seed} {model_name} {dataset_name} lr={rate:g}", flush=True)
-                try:
-                    run_task_process(config_path, device)
-                    # Keep sample loading/validation in the CPU stage so the
-                    # device slot can immediately launch its next computation.
-                    result = json.loads((artifact_path(task_root / "task_result.json")).read_text(encoding="utf-8"))
-                    result["sample_results"] = str(artifact_path(task_root / "sample_gradient_metrics.json"))
-                    results.append(result)
-                    print(f"[SUCCESS] compute exited; released {device}: seed={seed} {task_root.name}", flush=True)
-                    postprocessing.put(cpu_pool.submit(postprocess, config_path))
-                except Exception as error:
-                    failures.append(report_failure(task_root, "compute", error))
-        return results, failures
+                run_task_process(config_path, None, postprocess=True)
+                overall.write(f"[SUCCESS] task outputs ready: {artifact_scope(config_path.parent)}")
+                return None
+            except Exception as error:
+                return report_failure(artifact_scope(config_path.parent), "postprocess", error)
 
-    results, failures = [], []
-    # One CPU child at a time avoids plotting bursts competing with data loaders.
-    with ThreadPoolExecutor(max_workers=1) as cpu_pool:
-        with ThreadPoolExecutor(max_workers=len(devices)) as device_pool:
-            futures = [device_pool.submit(run_device, position, device, cpu_pool) for position, device in enumerate(devices)]
-            for future in as_completed(futures):
-                device_results, device_failures = future.result()
-                results.extend(device_results)
-                failures.extend(device_failures)
-        while not postprocessing.empty():
-            error = postprocessing.get_nowait().result()
-            if error:
-                failures.append(error)
+        def run_device(position: int, device: str, cpu_pool: ThreadPoolExecutor) -> tuple[list[dict[str, Any]], list[str]]:
+            results, failures = [], []
+            child_pos = overall.child_position(position)
+            while True:
+                try:
+                    model_name, dataset_name, rate = combinations.get_nowait()
+                except Empty:
+                    break
+                # All seeds of a combination stay sequential on the same device.
+                for seed in args.seeds:
+                    seed_root = args.output_root / f"seed_{seed}"
+                    task_root = task_seed_root(seed_root, task_slug(model_name, dataset_name, rate))
+                    task_root.mkdir(parents=True, exist_ok=True)
+                    config_path = artifact_path(task_root / "task_config.json")
+                    atomic_write_json(config_path, {
+                        "args": serialized, "model_name": model_name, "dataset_name": dataset_name,
+                        "learning_rate": rate, "seed": seed, "device_name": device,
+                        "runtime_device_name": "cuda:0" if torch.device(device).type == "cuda" else device,
+                        "position": child_pos, "seed_root": str(seed_root),
+                    })
+                    overall.start_subtask()
+                    overall.write(f"[INFO] start {device}: seed={seed} {model_name} {dataset_name} lr={rate:g}")
+                    try:
+                        run_task_process(config_path, device)
+                        # Keep sample loading/validation in the CPU stage so the
+                        # device slot can immediately launch its next computation.
+                        result = json.loads((artifact_path(task_root / "task_result.json")).read_text(encoding="utf-8"))
+                        result["sample_results"] = str(artifact_path(task_root / "sample_gradient_metrics.json"))
+                        results.append(result)
+                        overall.write(f"[SUCCESS] compute exited; released {device}: seed={seed} {task_root.name}")
+                        overall.advance(1, finish_active=1)
+                        postprocessing.put(cpu_pool.submit(postprocess, config_path))
+                    except Exception as error:
+                        failures.append(report_failure(task_root, "compute", error))
+                        overall.advance(1, failed=1, finish_active=1)
+            return results, failures
+
+        results, failures = [], []
+        # One CPU child at a time avoids plotting bursts competing with data loaders.
+        with ThreadPoolExecutor(max_workers=1) as cpu_pool:
+            with ThreadPoolExecutor(max_workers=len(devices)) as device_pool:
+                futures = [device_pool.submit(run_device, position, device, cpu_pool) for position, device in enumerate(devices)]
+                for future in as_completed(futures):
+                    device_results, device_failures = future.result()
+                    results.extend(device_results)
+                    failures.extend(device_failures)
+            while not postprocessing.empty():
+                error = postprocessing.get_nowait().result()
+                if error:
+                    failures.append(error)
     if failures:
-        atomic_write_json(artifact_path(args.output_root / "FAILED.json"), {"status": "failed", "failures": failures, "computed_tasks": len(results), "expected_tasks": len(build_jobs(args))})
+        atomic_write_json(artifact_path(args.output_root / "FAILED.json"), {"status": "failed", "failures": failures, "computed_tasks": len(results), "expected_tasks": total_tasks})
         raise RuntimeError(f"{len(failures)} task stage(s) failed; saved results retained. See {artifact_path(args.output_root / 'FAILED.json')}")
     return results
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 from runtime_optimizations import (
     GPUViewAugmenter,
     apply_subset_idea_guard,
@@ -31,6 +32,7 @@ import multiprocessing
 import os
 import random
 import statistics
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -999,7 +1001,8 @@ def evaluate_job(serialized_args: dict, model_name: str, dataset_name: str, prom
               f"{model_name} / {dataset_name}"),
         unit="image",
         position=progress_position,
-        leave=True,
+        leave=(progress_position == 0),
+        disable=not sys.stderr.isatty(),
     )
     max_target_step = step_targets[-1]
     for view_list, labels in progress:
@@ -1536,58 +1539,72 @@ def main():
     spawn_context = multiprocessing.get_context("spawn")
     progress_lock = spawn_context.RLock()
 
-    with ExitStack() as stack:
-        executors = [
-            stack.enter_context(ProcessPoolExecutor(
-                max_workers=1,
-                mp_context=spawn_context,
-                initializer=initialize_progress_lock,
-                initargs=(progress_lock,),
-            ))
-            for _ in devices
-        ]
-        futures = {}
-        for slot_index, (executor, device_name, device_jobs) in enumerate(zip(executors, devices, assignments)):
-            for (model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
-                 tta_steps, seed, origin_only_job) in device_jobs:
-                future = executor.submit(
-                    evaluate_job, serialized_args, model_name, dataset_name, prompt_init, seed,
-                    selection_fraction, learning_rate, tta_steps, device_name,
-                    slot_index, seed_log_paths[seed], origin_only_job,
-                )
-                futures[future] = (
-                    model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
-                    tta_steps, seed, device_name, origin_only_job,
-                )
-
-        for future in as_completed(futures):
-            payload = future.result()
-            payload_items = [payload] if isinstance(payload, dict) else list(payload)
-            for raw_item in payload_items:
-                result = Result(**raw_item)
-                results.append(result)
-                results.sort(key=lambda item: (
-                    model_order[item.model], dataset_order[item.dataset],
-                    prompt_order[item.prompt_init],
-                    fraction_order[item.selection_fraction],
-                    learning_rate_order[item.learning_rate],
-                    tta_step_order[item.tta_steps], seed_order[item.seed]
+    with OverallProgress(
+        logical_total,
+        desc="Overall",
+        unit="tasks",
+        lock=progress_lock,
+        total_runs=len(jobs),
+        enabled=len(jobs) > 1,
+    ) as overall:
+        with ExitStack() as stack:
+            executors = [
+                stack.enter_context(ProcessPoolExecutor(
+                    max_workers=1,
+                    mp_context=spawn_context,
+                    initializer=initialize_progress_lock,
+                    initargs=(progress_lock,),
                 ))
-                seed_results = [item for item in results if item.seed == result.seed]
-                write_results(seed_results, args.output_root / f"seed_{result.seed}")
-                mode_label = (
-                    "Only origin" if result.only_origin else
-                    f"count={result.selection_count}" if args.selection_count_mode else
-                    f"fraction={result.selection_fraction:.2%}"
-                )
-                print(
-                    f"[RESULT] {result.device} prompt={result.prompt_init!r} {mode_label} lr={result.learning_rate:g} "
-                    f"steps={result.tta_steps} "
-                    f"seed={result.seed} {result.model} {result.dataset}: "
-                    f"{result.correct_top1}/{result.samples} "
-                    f"({100 * result.top1_accuracy:.4f}%)",
-                    flush=True,
-                )
+                for _ in devices
+            ]
+            futures = {}
+            for slot_index, (executor, device_name, device_jobs) in enumerate(zip(executors, devices, assignments)):
+                for (model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
+                     tta_steps, seed, origin_only_job) in device_jobs:
+                    future = executor.submit(
+                        evaluate_job, serialized_args, model_name, dataset_name, prompt_init, seed,
+                        selection_fraction, learning_rate, tta_steps, device_name,
+                        overall.child_position(slot_index), seed_log_paths[seed], origin_only_job,
+                    )
+                    futures[future] = (
+                        model_name, dataset_name, prompt_init, selection_fraction, learning_rate,
+                        tta_steps, seed, device_name, origin_only_job,
+                    )
+
+            for future in as_completed(futures):
+                try:
+                    payload = future.result()
+                except BaseException:
+                    step_spec = futures[future][5]
+                    step_count = len(step_spec) if isinstance(step_spec, (list, tuple)) else 1
+                    overall.advance(step_count, failed=step_count, run_delta=1)
+                    raise
+                payload_items = [payload] if isinstance(payload, dict) else list(payload)
+                for raw_item in payload_items:
+                    result = Result(**raw_item)
+                    results.append(result)
+                    results.sort(key=lambda item: (
+                        model_order[item.model], dataset_order[item.dataset],
+                        prompt_order[item.prompt_init],
+                        fraction_order[item.selection_fraction],
+                        learning_rate_order[item.learning_rate],
+                        tta_step_order[item.tta_steps], seed_order[item.seed]
+                    ))
+                    seed_results = [item for item in results if item.seed == result.seed]
+                    write_results(seed_results, args.output_root / f"seed_{result.seed}")
+                    mode_label = (
+                        "Only origin" if result.only_origin else
+                        f"count={result.selection_count}" if args.selection_count_mode else
+                        f"fraction={result.selection_fraction:.2%}"
+                    )
+                    overall.write(
+                        f"[RESULT] {result.device} prompt={result.prompt_init!r} {mode_label} lr={result.learning_rate:g} "
+                        f"steps={result.tta_steps} "
+                        f"seed={result.seed} {result.model} {result.dataset}: "
+                        f"{result.correct_top1}/{result.samples} "
+                        f"({100 * result.top1_accuracy:.4f}%)"
+                    )
+                overall.advance(len(payload_items), ok=len(payload_items), run_delta=1)
 
     summary_root = args.output_root / "summary"
     write_results(results, summary_root)

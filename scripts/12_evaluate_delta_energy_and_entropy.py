@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 from runtime_optimizations import (
     GPUViewAugmenter,
     apply_subset_idea_guard,
@@ -408,78 +409,86 @@ def run_tasks(args, specs, *, task_runner=None, entrypoint=None, summary_writer=
     stop, summary_lock = Event(), Lock()
     completed_rows, results = [], []
 
-    def consume(device, position):
-        while not stop.is_set() and not queue.empty():
-            with gpu_lease(device, stop, workers_per_gpu=wpg) as acquired:
-                if not acquired or stop.is_set():
-                    return
-                try:
-                    group = queue.get_nowait()
-                except Empty:
-                    return
-                primary = group[0]
-                primary_root = Path(primary['task_root'])
-                runtime_dev = 'cuda:0' if device.startswith('cuda') else 'cpu'
-                prepared_siblings = []
-                for idx, item in enumerate(group):
-                    item_root = Path(item['task_root'])
-                    item_root.mkdir(parents=True, exist_ok=False)
-                    item.update(device=device, runtime_device=runtime_dev)
-                    if idx > 0:
-                        shared.atomic_write_json(artifact_path(item_root / 'task_config.json'), item)
-                        prepared_siblings.append(item)
-                if prepared_siblings:
-                    primary_payload = {**primary, 'sibling_specs': prepared_siblings}
-                else:
-                    primary_payload = primary
-                shared.atomic_write_json(artifact_path(primary_root / 'task_config.json'), primary_payload)
-                extra_info = []
-                if 'selection_key' in primary:
-                    extra_info.append(f"{primary['selection_key']}(k={primary['selection_count']})")
-                if 'selection_criterion' in primary:
-                    extra_info.append(f"selection={primary['selection_criterion']}")
-                if 'loss_function' in primary:
-                    extra_info.append(f"{primary['loss_function']} lambda={primary['lambda_weight']}")
-                n_label = (
-                    ','.join(str(item['n']) for item in group)
-                    if len(group) > 1 else str(primary['n'])
-                )
-                print(f"[INFO] {device}: {primary['dataset']} seed={primary['seed']} n={n_label} {primary['model']} LR={primary['learning_rate']:g}"
-                      + ((' | ' + ' | '.join(extra_info)) if extra_info else ''), flush=True)
-                try:
-                    runner(artifact_path(primary_root / 'task_config.json'), device, position,
-                           entrypoint=Path(entrypoint or __file__).resolve())
-                    group_results = []
-                    group_rows = []
-                    for item in group:
+    with OverallProgress(len(specs), desc="Overall", unit="tasks", total_runs=len(work_groups)) as overall:
+        def consume(device, position):
+            child_pos = overall.child_position(position)
+            while not stop.is_set() and not queue.empty():
+                with gpu_lease(device, stop, workers_per_gpu=wpg) as acquired:
+                    if not acquired or stop.is_set():
+                        return
+                    try:
+                        group = queue.get_nowait()
+                    except Empty:
+                        return
+                    primary = group[0]
+                    primary_root = Path(primary['task_root'])
+                    runtime_dev = 'cuda:0' if device.startswith('cuda') else 'cpu'
+                    prepared_siblings = []
+                    for idx, item in enumerate(group):
                         item_root = Path(item['task_root'])
-                        group_results.append(json.loads((artifact_path(item_root / 'COMPLETED.json')).read_text()))
-                        group_rows.extend(json.loads((artifact_path(item_root / 'results.json')).read_text()))
-                    with summary_lock:
-                        results.extend(group_results)
-                        completed_rows.extend(group_rows)
-                        summary_writer(args.output_root, completed_rows, args.seeds, complete=False)
-                        if result_writer is not None:
-                            result_writer(args.output_root, results, args.seeds, complete=False)
-                        shared.atomic_write_json(artifact_path(args.output_root / 'task_results.json'), results)
-                except Exception as error:
-                    stop.set()
-                    for item in group:
-                        item_root = Path(item['task_root'])
-                        shared.atomic_write_json(
-                            artifact_path(item_root / 'FAILED.json'),
-                            {'error': str(error), 'worker_log': str(artifact_path(primary_root / 'worker.log'))},
-                        )
-                    raise
+                        item_root.mkdir(parents=True, exist_ok=False)
+                        item.update(device=device, runtime_device=runtime_dev)
+                        if idx > 0:
+                            shared.atomic_write_json(artifact_path(item_root / 'task_config.json'), item)
+                            prepared_siblings.append(item)
+                    if prepared_siblings:
+                        primary_payload = {**primary, 'sibling_specs': prepared_siblings}
+                    else:
+                        primary_payload = primary
+                    shared.atomic_write_json(artifact_path(primary_root / 'task_config.json'), primary_payload)
+                    extra_info = []
+                    if 'selection_key' in primary:
+                        extra_info.append(f"{primary['selection_key']}(k={primary['selection_count']})")
+                    if 'selection_criterion' in primary:
+                        extra_info.append(f"selection={primary['selection_criterion']}")
+                    if 'loss_function' in primary:
+                        extra_info.append(f"{primary['loss_function']} lambda={primary['lambda_weight']}")
+                    n_label = (
+                        ','.join(str(item['n']) for item in group)
+                        if len(group) > 1 else str(primary['n'])
+                    )
+                    overall.start_subtask(len(group))
+                    overall.write(
+                        f"[INFO] {device}: {primary['dataset']} seed={primary['seed']} n={n_label} "
+                        f"{primary['model']} LR={primary['learning_rate']:g}"
+                        + ((' | ' + ' | '.join(extra_info)) if extra_info else '')
+                    )
+                    try:
+                        runner(artifact_path(primary_root / 'task_config.json'), device, child_pos,
+                               entrypoint=Path(entrypoint or __file__).resolve())
+                        group_results = []
+                        group_rows = []
+                        for item in group:
+                            item_root = Path(item['task_root'])
+                            group_results.append(json.loads((artifact_path(item_root / 'COMPLETED.json')).read_text()))
+                            group_rows.extend(json.loads((artifact_path(item_root / 'results.json')).read_text()))
+                        with summary_lock:
+                            results.extend(group_results)
+                            completed_rows.extend(group_rows)
+                            summary_writer(args.output_root, completed_rows, args.seeds, complete=False)
+                            if result_writer is not None:
+                                result_writer(args.output_root, results, args.seeds, complete=False)
+                            shared.atomic_write_json(artifact_path(args.output_root / 'task_results.json'), results)
+                        overall.advance(len(group_results), ok=len(group_results), finish_active=len(group), run_delta=1)
+                    except Exception as error:
+                        stop.set()
+                        for item in group:
+                            item_root = Path(item['task_root'])
+                            shared.atomic_write_json(
+                                artifact_path(item_root / 'FAILED.json'),
+                                {'error': str(error), 'worker_log': str(artifact_path(primary_root / 'worker.log'))},
+                            )
+                        overall.advance(len(group), ok=0, failed=len(group), finish_active=len(group), run_delta=1)
+                        raise
 
-    with ThreadPoolExecutor(max_workers=len(slot_devices)) as executor:
-        futures = [executor.submit(consume, device, position) for position, device in enumerate(slot_devices)]
-        for future in as_completed(futures):
-            try:
-                future.result()
-            except Exception:
-                stop.set()
-                raise
+        with ThreadPoolExecutor(max_workers=len(slot_devices)) as executor:
+            futures = [executor.submit(consume, device, position) for position, device in enumerate(slot_devices)]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception:
+                    stop.set()
+                    raise
     if len(results) != len(specs):
         raise RuntimeError(f'Only {len(results)}/{len(specs)} tasks completed')
     selection_keys = [s['selection_key'] for s in getattr(args, 'selection_settings', [])]

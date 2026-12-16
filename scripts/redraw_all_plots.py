@@ -21,6 +21,8 @@ import time
 
 import yaml
 
+from overall_progress import OverallProgress
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = {
  'plot_single_spectrum.py': ('plot_single_spectrum.py','sample_config.yaml'),
@@ -308,11 +310,13 @@ def main():
  report_path=audit/'report.json'
  def save():report_path.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
  save();print(f'Redrawing {len(jobs)} bundles; report: {report_path}',flush=True)
- with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-  futures=[pool.submit(redraw,j,audit) for j in jobs]
-  for future in as_completed(futures):
-   result=future.result();report['results'].append(result);save()
-   print(f"[{len(report['results'])}/{len(jobs)}] {result['status']} {result['bundle']} ({result['seconds']}s)",flush=True)
+ with OverallProgress(len(jobs),desc='Overall redraw',unit='bundles') as overall:
+  with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+   futures=[pool.submit(redraw,j,audit) for j in jobs]
+   for future in as_completed(futures):
+    result=future.result();report['results'].append(result);save()
+    overall.write(f"[{len(report['results'])}/{len(jobs)}] {result['status']} {result['bundle']} ({result['seconds']}s)")
+    overall.advance(1,ok=1 if result['status']=='ok' else 0,failed=0 if result['status']=='ok' else 1)
  print(f"Completed: {sum(r['status']=='ok' for r in report['results'])}/{len(jobs)} bundles",flush=True)
  if any(r['status']!='ok' for r in report['results']):raise SystemExit(1)
 

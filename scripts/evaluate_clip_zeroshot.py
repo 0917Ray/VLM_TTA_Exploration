@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from artifact_paths import new_execution, artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 from runtime_optimizations import configure_cpu_threads
 from task_outputs import atomic_output, atomic_text
 
@@ -448,7 +449,8 @@ def evaluate_dataset(model, text_features, dataset: Dataset, batch_size: int, nu
     global_class_indices = torch.tensor(candidate_indices, device=device)
     progress = tqdm(
         loader, desc=f"{device} / {model_name} / {dataset_name} / {population} / seed={seed}",
-        unit="batch", position=progress_position, leave=True, disable=not sys.stderr.isatty(),
+        unit="batch", position=progress_position, leave=(progress_position == 0),
+        disable=not sys.stderr.isatty(),
     )
     with torch.inference_mode():
         for images, labels in progress:
@@ -683,7 +685,8 @@ def evaluate_job(clip_module, args, class_index, names, model_name: str, dataset
         raise FileNotFoundError(f"Model checkpoint does not exist: {model_path}")
 
     logger.info("starting %s / %s / %s on %s", model_name, dataset_name, population, device)
-    print(f"[INFO] {device}: loading {model_name} for {dataset_name} / {population}", flush=True)
+    tqdm.write(f"[INFO] {device}: loading {model_name} for {dataset_name} / {population}", file=sys.stdout)
+    sys.stdout.flush()
     model, preprocess = clip_module.load(str(model_path), device=device, jit=False)
     model.eval()
     dataset = VariantDataset(args.data_root / dataset_name, dataset_name, class_index, preprocess)
@@ -725,9 +728,12 @@ def evaluate_job(clip_module, args, class_index, names, model_name: str, dataset
                 idea=args.idea,
                 probability_sums=probability_sums,
             ))
-            print(f"[RESULT] {device} seed={seed} {model_name} {dataset_name} / {population}: "
-                  f"group={group_samples}/{samples}, overall top1={100 * result.top1_accuracy:.4f}%",
-                  flush=True)
+            tqdm.write(
+                f"[RESULT] {device} seed={seed} {model_name} {dataset_name} / {population}: "
+                f"group={group_samples}/{samples}, overall top1={100 * result.top1_accuracy:.4f}%",
+                file=sys.stdout,
+            )
+            sys.stdout.flush()
             logger.info("result %s seed=%d %s %s %s: %d/%d (%.4f%%)", device, seed,
                         model_name, dataset_name, population, correct, samples,
                         100 * result.top1_accuracy)
@@ -741,14 +747,24 @@ def evaluate_job(clip_module, args, class_index, names, model_name: str, dataset
 
 def run_device_queue(clip_module, args, class_index, names, device_name: str,
                      jobs: list[tuple[str, str, str]], progress_position: int,
-                     logger: logging.Logger, record_results):
+                     logger: logging.Logger, record_results,
+                     *, overall: OverallProgress | None = None):
     logger.info("assigned to %s: %s", device_name, jobs)
     for model_name, dataset_name, population in jobs:
-        job_results, rank_results = evaluate_job(
-            clip_module, args, class_index, names, model_name, dataset_name,
-            population, device_name, progress_position, logger,
-        )
+        if overall is not None:
+            overall.start_subtask()
+        try:
+            job_results, rank_results = evaluate_job(
+                clip_module, args, class_index, names, model_name, dataset_name,
+                population, device_name, progress_position, logger,
+            )
+        except BaseException:
+            if overall is not None:
+                overall.advance(1, failed=1, finish_active=1)
+            raise
         record_results(job_results, rank_results)
+        if overall is not None:
+            overall.advance(1, finish_active=1)
 
 
 def assign_jobs(models: list[str], datasets: list[str], devices: list[str]) -> dict[str, list[tuple]]:
@@ -823,21 +839,24 @@ def main():
           f"{', '.join(devices)}", flush=True)
     logger.info("scheduling %d jobs across devices: %s", job_count, devices)
 
-    if worker_count == 1:
-        run_device_queue(
-            clip, args, class_index, names, devices[0], assignments[devices[0]], 0, logger, record_results
-        )
-    else:
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="clip-gpu") as executor:
-            futures = [
-                executor.submit(
-                    run_device_queue, clip, args, class_index, names, device_name,
-                    device_jobs, position, logger, record_results,
-                )
-                for position, (device_name, device_jobs) in enumerate(assignments.items())
-            ]
-            for future in as_completed(futures):
-                future.result()
+    with OverallProgress(job_count, desc="Overall", unit="tasks") as overall:
+        if worker_count == 1:
+            run_device_queue(
+                clip, args, class_index, names, devices[0], assignments[devices[0]],
+                overall.child_position(0), logger, record_results, overall=overall,
+            )
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="clip-gpu") as executor:
+                futures = [
+                    executor.submit(
+                        run_device_queue, clip, args, class_index, names, device_name,
+                        device_jobs, overall.child_position(position), logger, record_results,
+                        overall=overall,
+                    )
+                    for position, (device_name, device_jobs) in enumerate(assignments.items())
+                ]
+                for future in as_completed(futures):
+                    future.result()
 
     averages = average_results(results, args.models, args.datasets)
     write_grouped_results(results, rank_results, args.output_root, complete=True)

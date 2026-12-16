@@ -5,24 +5,25 @@ class_names: configs/evaluation/imagenet_classes_tpt.json
 model_root: models
 output_root: runs/13_tpt_loss_functions
 idea: loss_functions
-run_name: compare_3_selection_criteria_RN50                # null 时自动时间戳；已有同名 run 禁止覆盖
+run_name: across_seeds_3_datasets_models_H_lambda_delta_E                # null 时自动时间戳；已有同名 run 禁止覆盖
 datasets:
-  # - imagenetv2
+  - imagenetv2
   - imagenet-a
-  # - imagenet-r
-  # - imagenet-sketch
+  - imagenet-r
+  # - imagenet-sketch # 特别大的数据集
 models:                                # 每个模型独立参与 数据集 × seed × n × 模型 × LR × 筛选凭据 × loss 任务切分
   - RN50
-  # - ViT-B/16
+  - ViT-B/16
 devices:
   - cuda:0
   - cuda:1
   - cuda:2
-  - cuda:3
+  # - cuda:3
 workers_per_gpu: 1                     # 单卡并发任务槽位数；大显存卡可设为 2–3 提升多 Loss 吞吐
 seeds:
   - 42
-  # - 123
+  - 66
+  - 123
 learning_rates:
   - 0.003
 metrics:                               # 评测与绘图选择；不控制训练 loss，训练 E / ΔE 始终可用
@@ -30,24 +31,24 @@ metrics:                               # 评测与绘图选择；不控制训练
   - entropy
 selection_criteria:                    # 增广视图筛选凭据；启用 ≥2 项时自动触发与 low_entropy 的全视图排序一致性对比
   - low_entropy
-  - low_energy
+  # - low_energy
   - high_delta_energy
-  - low_delta_energy2
-  - high_delta_energy2
+  # - low_delta_energy2
+  # - high_delta_energy2
   # - high_entropy
   # - high_energy
 loss_functions:                         # 每个 loss 独立参与任务切分
-  - entropy
+  # - entropy
   - entropy_minus_delta_energy
   # - entropy_plus_exp_neg_delta_energy
-  - neg_delta_energy
+  # - neg_delta_energy
   # - energy
   # - entropy_plus_energy
   # - entropy_plus_exp_energy
-  - delta_energy2
-  - entropy_plus_delta_energy2
-  - neg_delta_energy2
-  - entropy_minus_delta_energy2
+  # - delta_energy2
+  # - entropy_plus_delta_energy2
+  # - neg_delta_energy2
+  # - entropy_minus_delta_energy2
   # - entropy_plus_exp_neg_delta_energy2
 lambdas:                               # 混合 loss 扫描此项；纯目标不重复
   # - 1.0
@@ -57,9 +58,9 @@ lambdas:                               # 混合 loss 扫描此项；纯目标不
   # - 5.0
 tau: 1.0                               # Energy 温度，作用于能量视图筛选、训练 E / ΔE / ΔE₂ 和评测 Energy
 n:                                     # ΔE₁ 仅选前 n 大类别，各独立处理后平均 n 项；与 n 无关的目标自动跨 n 合并执行一次
-  - 1
+  # - 1
   # - 2
-  - 3
+  # - 3
   # - 4
   - 5
 mask_p:                                # ΔE₂ 特征掩码保留比例 p ∈ (0, 1]（默认 10%，即 0.1；支持多个比例对比，非 ΔE₂ 任务不重复跑）
@@ -68,13 +69,13 @@ mask_p:                                # ΔE₂ 特征掩码保留比例 p ∈ (
   # - 0.2
 views: 64
 gpu_augment: false                     # true 时改用 GPU transforms.v2 加速多视图生成（默认 false 严格对齐原版 PIL）
-selection_fractions: false              # 按比例筛选视图；与 selection_counts 二选一
+selection_fractions: true              # 按比例筛选视图；与 selection_counts 二选一
 fraction_options:                      # 候选比例；仅 selection_fractions 为 true 时生效
   - 0.1
-selection_counts: true                # 按数量筛选视图；与 selection_fractions 二选一
+selection_counts: false               # 按数量筛选视图；与 selection_fractions 二选一
 count_options:                         # 候选数量；仅 selection_counts 为 true 时生效，范围 1..views
-  - 3
-  # - 6
+  # - 3
+  - 6
 weight_decay: 0.01
 prompt_init: a photo of a
 resolution: 224

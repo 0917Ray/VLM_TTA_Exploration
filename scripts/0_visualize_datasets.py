@@ -13,9 +13,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from PIL import Image, ImageOps, UnidentifiedImageError
+from tqdm import tqdm
 import yaml
 
 from artifact_paths import new_execution, writable
+from overall_progress import OverallProgress
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -167,7 +169,8 @@ def style_axis(axis, image, args):
         spine.set_linewidth(args["border_width"])
 
 
-def make_contact_sheet(name: str, root: Path, output: Path, seed: int, args, class_names):
+def make_contact_sheet(name: str, root: Path, output: Path, seed: int, args, class_names,
+                       *, progress_position: int = 0, log_fn=None):
     """Save the sampled display pixels so future restyling needs no raw dataset."""
     import csv
     from publication_style import chart_csv_output
@@ -178,7 +181,16 @@ def make_contact_sheet(name: str, root: Path, output: Path, seed: int, args, cla
     assets = bundle / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     rows = []
-    for index, (category, path) in enumerate(selected):
+    progress = tqdm(
+        enumerate(selected),
+        total=len(selected),
+        desc=f"{name} gallery",
+        unit="class",
+        position=progress_position,
+        leave=(progress_position == 0),
+        disable=not sys.stderr.isatty(),
+    )
+    for index, (category, path) in progress:
         label = class_names[0].get(category) if name == "imagenetv2" else class_names[1].get(category)
         if label is None:
             raise ValueError(f"No ImageNet class name for {name} category {category}")
@@ -203,7 +215,8 @@ def make_contact_sheet(name: str, root: Path, output: Path, seed: int, args, cla
     config_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
     copy_plot_asset(Path(__file__).with_name("plot_dataset_gallery.py"), bundle / "plot_dataset_gallery.py")
     paths = render(config_path)
-    print(f"[SUCCESS] {name}: saved {len(selected)} classes and portable gallery bundle to {bundle}")
+    emit = log_fn or (lambda msg: print(msg, flush=True))
+    emit(f"[SUCCESS] {name}: saved {len(selected)} classes and portable gallery bundle to {bundle}")
     return paths
 
 
@@ -217,20 +230,26 @@ def main():
         class_names = load_class_names(args["class_index"])
     except (OSError, ValueError, json.JSONDecodeError) as error:
         raise SystemExit(f"[FAIL] Cannot load class index: {error}") from error
-    for index, name in enumerate(args["datasets"]):
-        root = args["data_root"] / name
-        if name == "imagenet" and (root / "train").is_dir():
-            root = root / "train"
-        if not root.is_dir():
-            raise SystemExit(f"[FAIL] Dataset directory does not exist: {root}")
-        print(f"[INFO] {name}: selecting {args['num_classes']} classes from {root}", flush=True)
-        try:
-            make_contact_sheet(
-                name, root, args["output_root"] / name / "plots" / "contact_sheet.png",
-                args["seed"] + index, args, class_names,
-            )
-        except (OSError, ValueError) as error:
-            raise SystemExit(f"[FAIL] {name}: {error}") from error
+    with OverallProgress(len(args["datasets"]), desc="Overall", unit="datasets") as overall:
+        for index, name in enumerate(args["datasets"]):
+            root = args["data_root"] / name
+            if name == "imagenet" and (root / "train").is_dir():
+                root = root / "train"
+            if not root.is_dir():
+                raise SystemExit(f"[FAIL] Dataset directory does not exist: {root}")
+            overall.start_subtask()
+            overall.write(f"[INFO] {name}: selecting {args['num_classes']} classes from {root}")
+            try:
+                make_contact_sheet(
+                    name, root, args["output_root"] / name / "plots" / "contact_sheet.png",
+                    args["seed"] + index, args, class_names,
+                    progress_position=overall.child_position(0),
+                    log_fn=overall.write,
+                )
+            except (OSError, ValueError) as error:
+                overall.advance(1, failed=1, finish_active=1)
+                raise SystemExit(f"[FAIL] {name}: {error}") from error
+            overall.advance(1, finish_active=1)
     writable(args["output_root"] / "metadata/COMPLETED.json").write_text(
         json.dumps({"status": "complete"}, indent=2) + "\n", encoding="utf-8"
     )

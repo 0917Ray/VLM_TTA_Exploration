@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from artifact_paths import artifact_path, artifact_scope, writable, task_seed_root, task_artifacts
 from output_summaries import partition_summaries
+from overall_progress import OverallProgress
 
 
 import argparse
@@ -16,6 +17,7 @@ import math
 import multiprocessing
 import os
 import statistics
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -874,8 +876,8 @@ def evaluate_task(
         ),
         unit="image",
         position=progress_position,
-        leave=True,
-        disable=not os.isatty(1),
+        leave=(progress_position == 0),
+        disable=not sys.stderr.isatty(),
     )
     with writable(incremental_path).open("w", encoding="utf-8", buffering=1) as incremental_stream:
         for view_list, labels, sample_ids in progress:
@@ -1353,49 +1355,54 @@ def run_jobs(
     results_by_seed: dict[int, list[dict[str, Any]]] = {
         seed: [] for seed in args.seeds
     }
-    with ExitStack() as stack:
-        executors = [
-            stack.enter_context(ProcessPoolExecutor(
-                max_workers=1,
-                mp_context=spawn_context,
-                initializer=initialize_progress_lock,
-                initargs=(progress_lock,),
-            ))
-            for _ in devices
-        ]
-        futures = {}
-        for position, (executor, device, device_jobs) in enumerate(
-            zip(executors, devices, assignments)
-        ):
-            for seed, model_name, dataset_name, selection_spec, steps in device_jobs:
-                seed_root = args.output_root / f"seed_{seed}"
-                future = executor.submit(
-                    evaluate_task, serialized_args, model_name, dataset_name, seed,
-                    steps, selection_spec, device, position, str(seed_root),
+    with OverallProgress(len(jobs), desc="Overall", unit="tasks", lock=progress_lock) as overall:
+        with ExitStack() as stack:
+            executors = [
+                stack.enter_context(ProcessPoolExecutor(
+                    max_workers=1,
+                    mp_context=spawn_context,
+                    initializer=initialize_progress_lock,
+                    initargs=(progress_lock,),
+                ))
+                for _ in devices
+            ]
+            futures = {}
+            for position, (executor, device, device_jobs) in enumerate(
+                zip(executors, devices, assignments)
+            ):
+                for seed, model_name, dataset_name, selection_spec, steps in device_jobs:
+                    seed_root = args.output_root / f"seed_{seed}"
+                    future = executor.submit(
+                        evaluate_task, serialized_args, model_name, dataset_name, seed,
+                        steps, selection_spec, device, overall.child_position(position), str(seed_root),
+                    )
+                    futures[future] = (model_name, dataset_name, selection_spec, steps, device)
+            for future in as_completed(futures):
+                try:
+                    result = future.result()
+                except BaseException:
+                    overall.advance(1, failed=1)
+                    raise
+                result_selection_spec = selection_spec_from_result(result)
+                results.append(result)
+                seed_results = results_by_seed[int(result["seed"])]
+                seed_results.append(result)
+                seed_results.sort(key=lambda row: (
+                    args.models.index(row["model"]),
+                    args.datasets.index(row["dataset"]),
+                    args.selection_specs.index(selection_spec_from_result(row)),
+                    args.tta_step_values.index(row["tta_steps"]),
+                ))
+                write_records(
+                    args.output_root / f"seed_{result['seed']}", seed_results,
+                    f"Seed {result['seed']}",
                 )
-                futures[future] = (model_name, dataset_name, selection_spec, steps, device)
-        for future in as_completed(futures):
-            result = future.result()
-            result_selection_spec = selection_spec_from_result(result)
-            results.append(result)
-            seed_results = results_by_seed[int(result["seed"])]
-            seed_results.append(result)
-            seed_results.sort(key=lambda row: (
-                args.models.index(row["model"]),
-                args.datasets.index(row["dataset"]),
-                args.selection_specs.index(selection_spec_from_result(row)),
-                args.tta_step_values.index(row["tta_steps"]),
-            ))
-            write_records(
-                args.output_root / f"seed_{result['seed']}", seed_results,
-                f"Seed {result['seed']}",
-            )
-            print(
-                f"[SUCCESS] seed={result['seed']} {result['model']} {result['dataset']} "
-                f"{selection_slug(result_selection_spec)} "
-                f"steps={result['tta_steps']} top1={100 * result['top1_accuracy']:.4f}%",
-                flush=True,
-            )
+                overall.write(
+                    f"[SUCCESS] seed={result['seed']} {result['model']} {result['dataset']} "
+                    f"{selection_slug(result_selection_spec)} "
+                    f"steps={result['tta_steps']} top1={100 * result['top1_accuracy']:.4f}%"
+                )
+                overall.advance(1)
     return results
 
 
